@@ -35,6 +35,9 @@ Blood language. No Python in the final product. Python source at
 - src/modules/hotkeys.blood — hotkey spec parse/label + X11 grab orchestration (port of hotkey.py + dictate.py grab fns)
 - src/modules/hud.blood    — HUD state machine (stages: listening/decoding/idle) — pure logic, no windowing
 - src/modules/settings.blood — app settings load/save (port of app_settings.py)
+- src/ffi/{draw,window}.blood — drawing and window calls
+- src/modules/widgets.blood — colours, fonts, buttons, switches
+- src/modules/window.blood — the History / Settings / Engine log / About window
 - src/main.blood           — entry: wires everything (LAST, after all modules exist)
 
 ## Data contract (shared types — define once, in src/types.blood, owned by worker u01)

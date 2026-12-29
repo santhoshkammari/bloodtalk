@@ -34,10 +34,10 @@ fi
 
 export PATH="$HOME/.blood/bin:$PATH"
 missing=()
-for tool in blood arecord xclip xdotool xprop; do command -v "$tool" >/dev/null || missing+=("$tool"); done
+for tool in blood arecord xclip xdotool xprop curl zstd; do command -v "$tool" >/dev/null || missing+=("$tool"); done
 if [ ${#missing[@]} -gt 0 ]; then
     echo "missing: ${missing[*]}" >&2
-    echo "blood: https://blood-lang.org  others: sudo apt install alsa-utils xclip xdotool x11-utils libxft-dev libxinerama-dev" >&2
+    echo "blood: https://blood-lang.org  others: sudo apt install alsa-utils xclip xdotool x11-utils libxft-dev libxinerama-dev zstd curl" >&2
     exit 1
 fi
 

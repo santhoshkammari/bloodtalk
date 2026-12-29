@@ -2,7 +2,11 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
-Speech engine: `BLOOD_CPU=native blood build phonon.transcribe.main --opt s -o transcribe` (no links in here),
+The app: `src/main.blood` (`phonon-blood [window|start|stop|restart|status|run|autostart on|off]`). Install or update it with `./install-blood.sh`
+at the repo root. `run` is the dictation engine (`dictation`, `live`, `segmenter`, `hud`), `window` the History/Settings window (`window`, `widgets`).
+Drawing is `ffi/draw` and `ffi/window`. Give fonts a `pixelsize`: point sizes shrink on screens with a low DPI setting.
+
+Speech engine alone: `BLOOD_CPU=native blood build phonon.transcribe.main --opt s -o transcribe` (no links in here),
 then `./transcribe MODEL_DIR FILE.wav...` (16 kHz mono 16-bit; `PHONON_WORDS=1` adds word times in ms).
 `BLOOD_CPU=native` matters: the multiply needs AVX-512 VNNI to be fast. A plain build gives the same text on any AVX2 machine, but about
 8 times slower, and a native build only runs on processors like the one it was built on.
