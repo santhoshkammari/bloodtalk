@@ -1,0 +1,741 @@
+namespace phonon.modules
+
+// u05: segmenter — port of phonon-dictation/live_decode.py (segmentation half).
+// Pure logic, no I/O: audio in, segments out.
+//
+// Two cut levels run over the microphone stream:
+// - final cuts at long pauses split a recording into windows;
+// - speculative cuts at short pauses inside the open window trigger a
+//   background decode of the window so far (the decode side is LiveDecoder,
+//   threading + engine callbacks — not ported here; see NOTES-u05.md).
+//
+// Python parity notes:
+// - Segmenter/TieredSegmenter/Window/Session and the pad_short/RMS helpers are
+//   ported line for line; LiveDecoder, _result, _to_pcm16, read_pcm16 and the
+//   audio-file plumbing stay behind (I/O + threads, u10 wiring).
+// - Where Python returns raw np arrays, the port returns phonon.types.Segment
+//   (CONTRACT.md): pcm carries the same samples, start_ms/end_ms the same
+//   cut position the Python code reports as a sample offset (ms = samples /
+//   SR * 1000). TieredSegmenter.feed returns the tuple Python returns, with
+//   Segments instead of bare offsets; final_offset()/fine_offset() give the
+//   exact Python sample offsets.
+// - feed/add take phonon.types.Chunk by borrow and clone the samples into the
+//   buffer (Python aliases the array; Blood has no shared references).
+
+/// Capture sample rate: 16 kHz mono float (Python SR).
+pub const SR: u64 = 16000
+
+/// The C encoder fails (rc=-1) on clips under ~0.1 s; pad short ones (Python
+/// MIN_DECODE_SAMPLES = SR // 2).
+pub const MIN_DECODE_SAMPLES: u64 = SR / 2
+
+// ------------------------------------------------------------- level/RMS
+
+/// sqrt by Newton iteration — std has no sqrt. Converges quadratically from
+/// the initial guess below; 60 iterations cover the whole f64 range.
+priv fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g: f64 = if x >= 1.0 { x } else { 1.0 }
+    let i: u64 = 0
+    while i < 60 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    g
+}
+
+/// RMS level of one chunk: sqrt(mean(x^2)); 0.0 for an empty chunk
+/// (Python feed's `float(np.sqrt(np.mean(np.square(chunk)))) if len(chunk) else 0.0`).
+/// Computed in f64 where numpy keeps f32 — gate thresholds (0.004 scale) are
+/// nowhere near the rounding difference.
+pub fn chunk_level(chunk: phonon.types.Chunk) -> f64 {
+    let n: u64 = chunk.samples.len()
+    if n == 0 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for x in chunk.samples {
+        let v: f64 = x.to_f64()
+        sum += v * v
+    }
+    sqrt_f64(sum / n.to_f64())
+}
+
+/// Pad a clip up to MIN_DECODE_SAMPLES with trailing silence (Python pad_short).
+/// Takes ownership: a clip already long enough is returned as-is, no copy.
+pub fn pad_short(move audio: Vec<f32>) -> Vec<f32> {
+    if audio.len() >= MIN_DECODE_SAMPLES {
+        return audio
+    }
+    let need: u64 = MIN_DECODE_SAMPLES - audio.len()
+    let i: u64 = 0
+    while i < need {
+        audio.push(0.0)
+        i += 1
+    }
+    audio
+}
+
+// -------------------------------------------------------------- Segmenter
+
+/// Cut a stream of small chunks into contiguous segments at pauses.
+///
+/// A chunk is quiet when its RMS is below max(noise_floor, gate_ratio *
+/// loudest chunk of this segment). A segment is cut once it is at least
+/// `min_segment_sec` long, has had speech, and ends in `pause_sec` of quiet.
+/// At `max_segment_sec` it is cut after its quietest chunk in the second half.
+///
+/// Python: live_decode.Segmenter.
+pub struct Segmenter {
+    pause_samples: u64,
+    min_samples: u64,
+    max_samples: u64,
+    noise_floor: f64,
+    gate_ratio: f64,
+    chunks: Vec<Vec<f32>>,
+    levels: Vec<f64>,
+    samples: u64,
+    loudest: f64,
+    quiet_samples: u64,
+    /// Samples cut away before the current buffer — the segment timeline origin
+    /// (Python tracks this implicitly as TieredSegmenter's offsets).
+    base: u64,
+}
+
+/// Python defaults: pause_sec=0.6, min_segment_sec=4.0, max_segment_sec=30.0,
+/// noise_floor=0.004, gate_ratio=0.18.
+pub fn Segmenter.with_defaults() -> Segmenter {
+    Segmenter.new(0.6, 4.0, 30.0, 0.004, 0.18)
+}
+
+pub fn Segmenter.new(pause_sec: f64, min_segment_sec: f64, max_segment_sec: f64, noise_floor: f64, gate_ratio: f64) -> Segmenter {
+    Segmenter {
+        pause_samples: (pause_sec * SR.to_f64()).to_u64(),
+        min_samples: (min_segment_sec * SR.to_f64()).to_u64(),
+        max_samples: (max_segment_sec * SR.to_f64()).to_u64(),
+        noise_floor: noise_floor,
+        gate_ratio: gate_ratio,
+        chunks: Vec.new(),
+        levels: Vec.new(),
+        samples: 0,
+        loudest: 0.0,
+        quiet_samples: 0,
+        base: 0,
+    }
+}
+
+/// Add one chunk; return a finished segment when one is cut
+/// (Python: feed -> np.ndarray | None).
+pub fn Segmenter.feed(mut s: Segmenter, chunk: phonon.types.Chunk) -> Option<phonon.types.Segment> {
+    let level: f64 = chunk_level(chunk)
+    let n: u64 = chunk.samples.len()
+    s.chunks.push(chunk.samples.clone())
+    s.levels.push(level)
+    s.samples += n
+    s.loudest = std.f64.max(s.loudest, level)
+
+    let threshold: f64 = std.f64.max(s.noise_floor, s.gate_ratio * s.loudest)
+    if level < threshold {
+        s.quiet_samples += n
+    } else {
+        s.quiet_samples = 0
+    }
+
+    let had_speech: bool = s.loudest >= s.noise_floor
+    if had_speech && s.samples >= s.min_samples && s.quiet_samples >= s.pause_samples {
+        let end: u64 = s.chunks.len()
+        return .Some(s.cut(end))
+    }
+    if s.samples >= s.max_samples {
+        let end: u64 = s.quietest_cut()
+        return .Some(s.cut(end))
+    }
+    .None
+}
+
+/// The unfinished tail, or None when nothing is buffered (Python: flush).
+pub fn Segmenter.flush(mut s: Segmenter) -> Option<phonon.types.Segment> {
+    if s.chunks.len() == 0 {
+        return .None
+    }
+    let end: u64 = s.chunks.len()
+    .Some(s.cut(end))
+}
+
+/// Chunk index the max-segment cut lands after: one past the quietest chunk in
+/// the second half of the buffered levels (Python _quietest_cut; np.argmin
+/// picks the first minimum, so a strict `<` scan matches).
+priv fn Segmenter.quietest_cut(s: Segmenter) -> u64 {
+    let n: u64 = s.levels.len()
+    let start: u64 = n / 2
+    let best: u64 = start
+    let best_v: f64 = s.levels[start]
+    let i: u64 = start + 1
+    while i < n {
+        let v: f64 = s.levels[i]
+        if v < best_v {
+            best_v = v
+            best = i
+        }
+        i += 1
+    }
+    best + 1
+}
+
+/// Cut after chunk index `end`: the segment is chunks[0..end], the buffer keeps
+/// chunks[end..] (Python _cut + _reset: samples re-summed, loudest re-maxed over
+/// the kept levels, quiet run reset to 0).
+priv fn Segmenter.cut(mut s: Segmenter, end: u64) -> phonon.types.Segment {
+    let seg_start: u64 = s.base
+    // Drain the first `end` chunks in order into pcm: reverse, pop end times,
+    // reverse back (Vec has no move-out-of-index; pop is the move tool).
+    let pcm: Vec<f32> = Vec.new()
+    std.Vec.reverse(mut s.chunks)
+    let i: u64 = 0
+    while i < end {
+        let c: Vec<f32> = try { std.Vec.pop(mut s.chunks)? } catch { std.NotFound => Vec.new() }
+        std.Vec.append_move(mut pcm, move c)
+        i += 1
+    }
+    std.Vec.reverse(mut s.chunks)
+    // Same drain for the levels: keep levels[end..].
+    std.Vec.reverse(mut s.levels)
+    let j: u64 = 0
+    while j < end {
+        let _l: f64 = try { std.Vec.pop(mut s.levels)? } catch { std.NotFound => 0.0 }
+        j += 1
+    }
+    std.Vec.reverse(mut s.levels)
+
+    let seg_len: u64 = pcm.len()
+    s.samples -= seg_len
+    let loudest: f64 = 0.0
+    for l in s.levels {
+        loudest = std.f64.max(loudest, l)
+    }
+    s.loudest = loudest
+    s.quiet_samples = 0
+    s.base += seg_len
+    phonon.types.Segment {
+        start_ms: (seg_start * 1000) / SR,
+        end_ms: ((seg_start + seg_len) * 1000) / SR,
+        pcm: pcm,
+    }
+}
+
+// ---------------------------------------------------------- TieredSegmenter
+
+/// Final cuts at long pauses, speculative cuts at short pauses (Python
+/// TieredSegmenter). Both segmenters see the same stream from sample 0, so a
+/// cut's Segment.start_ms/end_ms is the Python offset in ms.
+pub struct TieredSegmenter {
+    final_seg: Segmenter,
+    fine_seg: Segmenter,
+    final_end: u64,
+    fine_end: u64,
+}
+
+/// Python defaults: pause_sec=1.0, fine_pause_sec=0.3, min_segment_sec=4.0,
+/// fine_min_sec=2.0, max_segment_sec=30.0, noise_floor=0.004, gate_ratio=0.18.
+pub fn TieredSegmenter.with_defaults() -> TieredSegmenter {
+    TieredSegmenter.new(1.0, 0.3, 4.0, 2.0, 30.0, 0.004, 0.18)
+}
+
+pub fn TieredSegmenter.new(pause_sec: f64, fine_pause_sec: f64, min_segment_sec: f64, fine_min_sec: f64, max_segment_sec: f64, noise_floor: f64, gate_ratio: f64) -> TieredSegmenter {
+    TieredSegmenter {
+        final_seg: Segmenter.new(pause_sec, min_segment_sec, max_segment_sec, noise_floor, gate_ratio),
+        fine_seg: Segmenter.new(fine_pause_sec, fine_min_sec, max_segment_sec, noise_floor, gate_ratio),
+        final_end: 0,
+        fine_end: 0,
+    }
+}
+
+/// (final cut, speculative cut) after this chunk — Python feed's
+/// `(final_offset, fine_offset)` tuple, with the cut Segments in place of the
+/// bare offsets (None stays None).
+pub fn TieredSegmenter.feed(mut t: TieredSegmenter, chunk: phonon.types.Chunk) -> (Option<phonon.types.Segment>, Option<phonon.types.Segment>) {
+    let final_cut: Option<phonon.types.Segment> = t.final_seg.feed(chunk)
+    if final_cut is .Some(seg) {
+        t.final_end += seg.pcm.len()
+    }
+    let fine_cut: Option<phonon.types.Segment> = t.fine_seg.feed(chunk)
+    if fine_cut is .Some(seg) {
+        t.fine_end += seg.pcm.len()
+    }
+    (final_cut, fine_cut)
+}
+
+/// Samples cut at final seams so far (Python _final_end).
+pub fn TieredSegmenter.final_offset(t: TieredSegmenter) -> u64 {
+    t.final_end
+}
+
+/// Samples cut at speculative seams so far (Python _fine_end).
+pub fn TieredSegmenter.fine_offset(t: TieredSegmenter) -> u64 {
+    t.fine_end
+}
+
+// ------------------------------------------------------------------ Window
+
+/// A stretch of a session between two final cuts; `text` covers audio[start:covered].
+///
+/// `words` are engine word timings from the start of the session when the
+/// decoder gives them, else None. Python keeps (word, start_s, end_s) float
+/// seconds; the port uses phonon.types.WordTiming (ms) — the contract unit.
+///
+/// Python: live_decode.Window.
+pub struct Window {
+    pub start: u64,
+    pub end: Option<u64>,
+    pub covered: u64,
+    pub text: str,
+    pub wanted: Option<u64>,
+    pub words: Option<Vec<phonon.types.WordTiming>>,
+}
+
+/// covered starts at start (Python __post_init__).
+pub fn Window.new(start: u64) -> Window {
+    Window {
+        start: start,
+        end: .None,
+        covered: start,
+        text: "",
+        wanted: .None,
+        words: .None,
+    }
+}
+
+// ----------------------------------------------------------------- Session
+
+/// One dictation recording: its audio, its windows, its outcome
+/// (Python live_decode.Session, minus the .pcm file writing that u10 does).
+pub struct Session {
+    pub audio_path: Option<str>,
+    pub samples: u64,
+    pub released_at: f64,
+    pub windows: Vec<Window>,
+    pub errors: Vec<str>,
+    pub discarded: bool,
+    pub finished: bool,
+    chunks: Vec<Vec<f32>>,
+    offsets: Vec<u64>,
+}
+
+/// audio_path None → no .pcm file (Python default). windows starts [Window(0)].
+pub fn Session.new(move audio_path: Option<str>) -> Session {
+    let windows: Vec<Window> = Vec.new()
+    windows.push(Window.new(0))
+    Session {
+        audio_path: audio_path,
+        samples: 0,
+        released_at: 0.0,
+        windows: windows,
+        errors: Vec.new(),
+        discarded: false,
+        finished: false,
+        chunks: Vec.new(),
+        offsets: Vec.new(),
+    }
+}
+
+/// Recording length in seconds (Python seconds property).
+pub fn Session.seconds(s: Session) -> f64 {
+    s.samples.to_f64() / SR.to_f64()
+}
+
+/// Per-window texts (Python texts property).
+pub fn Session.texts(s: Session) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for w in s.windows {
+        out.push(w.text.clone())
+    }
+    out
+}
+
+/// All window texts joined with spaces, empties dropped (Python text property).
+pub fn Session.text(s: Session) -> str {
+    let parts: Vec<str> = Vec.new()
+    for w in s.windows {
+        if w.text.len() > 0 {
+            parts.push(w.text.clone())
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Buffer one chunk (Python add). Clones the samples: the segmenter and the
+/// caller keep using the chunk they handed in.
+pub fn Session.add(mut s: Session, chunk: phonon.types.Chunk) {
+    s.offsets.push(s.samples)
+    s.chunks.push(chunk.samples.clone())
+    s.samples += chunk.samples.len()
+}
+
+/// Samples [start, end) of the recording, copying only the chunks that overlap
+/// them (Python audio: bisect for the first/last chunk, slice, clamp).
+pub fn Session.audio(s: Session, start: u64, end: u64) -> Vec<f32> {
+    if s.offsets.len() == 0 {
+        return Vec.new()
+    }
+    let first: u64 = std.num.max(bisect_right(s.offsets.view_of(), start), 1) - 1
+    let last: u64 = bisect_left(s.offsets.view_of(), end)
+    if first >= last {
+        return Vec.new()
+    }
+    let out: Vec<f32> = Vec.new()
+    // Iterate all chunks; i tracks the chunk index so c and offsets[i] align
+    // (skipping via a counter would misalign them).
+    let i: u64 = 0
+    for c in s.chunks {
+        if i >= first && i < last {
+            let off: u64 = s.offsets[i]
+            let clen: u64 = c.len()
+            let lo: u64 = std.num.max(start, off)
+            let hi: u64 = std.num.min(end, off + clen)
+            if hi > lo {
+                let cv: view [f32] = c.view_of()
+                for x in cv[(lo - off)..(hi - off)] {
+                    out.push(x)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Delete the session's .pcm file when there is one (Python delete_audio:
+/// unlink(missing_ok=True)). The port ignores every removal error, not just
+/// "missing" — std.sys.Fs.remove gives no errno detail worth branching on.
+pub fn Session.delete_audio(s: Session) needs { std.sys.Fs } {
+    if s.audio_path is .Some(p) {
+        try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+// ------------------------------------------------------------ bisect helpers
+
+/// First index with xs[i] > x (Python bisect.bisect_right); xs non-decreasing.
+priv fn bisect_right(xs: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if xs[mid] <= x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// First index with xs[i] >= x (Python bisect.bisect_left); xs non-decreasing.
+priv fn bisect_left(xs: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if xs[mid] < x {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// ------------------------------------------------------------------- tests
+
+/// Constant-amplitude "tone": RMS equals the amplitude exactly. A sine would
+/// need std sin (none exists); gating only sees RMS, so a constant is enough.
+priv fn mk_tone(n: u64, amp: f32) -> phonon.types.Chunk {
+    let v: Vec<f32> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        v.push(amp)
+        i += 1
+    }
+    phonon.types.Chunk { samples: v, rate: 16000 }
+}
+
+/// n samples of silence.
+priv fn mk_silence(n: u64) -> phonon.types.Chunk {
+    let v: Vec<f32> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        v.push(0.0)
+        i += 1
+    }
+    phonon.types.Chunk { samples: v, rate: 16000 }
+}
+
+test "rms of constant burst equals amplitude, silence is zero" {
+    assert chunk_level(mk_tone(1600, 0.5)) == 0.5
+    assert chunk_level(mk_tone(1600, 0.25)) == 0.25
+    assert chunk_level(mk_silence(1600)) == 0.0
+    assert chunk_level(mk_silence(0)) == 0.0
+}
+
+test "pad_short pads to 8000 and leaves long clips alone" {
+    let short = mk_silence(100).samples
+    let padded = pad_short(short)
+    assert padded.len() == 8000
+    let long = mk_tone(9000, 0.5).samples
+    let again = pad_short(long)
+    assert again.len() == 9000
+    let exact_in = mk_silence(8000).samples
+    let exact = pad_short(exact_in)
+    assert exact.len() == 8000
+}
+
+test "pure silence never cuts" {
+    let s = Segmenter.with_defaults()
+    let i: u64 = 0
+    while i < 100 {
+        let cut = s.feed(mk_silence(1600))
+        assert cut is .None
+        i += 1
+    }
+    // 160k samples: under max (30 s), no speech ever seen — no cut during feed.
+    // flush still returns the buffered tail (Python flush parity).
+    let tail = s.flush()
+    assert tail is .Some(_)
+    if tail is .Some(seg) {
+        assert seg.pcm.len() == 160000
+        assert seg.end_ms == 10000
+    }
+}
+
+test "pause cut lands exactly when quiet run reaches pause_sec" {
+    let s = Segmenter.with_defaults()
+    // 48 chunks of speech = 76800 samples >= min_samples 64000, speech seen.
+    let i: u64 = 0
+    while i < 48 {
+        assert s.feed(mk_tone(1600, 0.5)) is .None
+        i += 1
+    }
+    // Now silence: pause_samples = 9600 = 6 chunks of 1600.
+    let j: u64 = 0
+    while j < 5 {
+        assert s.feed(mk_silence(1600)) is .None
+        j += 1
+    }
+    let cut = s.feed(mk_silence(1600))
+    assert cut is .Some(_)
+    if cut is .Some(seg) {
+        assert seg.pcm.len() == 48 * 1600 + 6 * 1600
+        assert seg.start_ms == 0
+        assert seg.end_ms == (54 * 1600 * 1000) / 16000
+    }
+    // The cut consumed everything; nothing left to flush.
+    assert s.flush() is .None
+}
+
+test "min segment guard holds the cut until min_samples" {
+    let s = Segmenter.with_defaults()
+    // 1.2 s speech (19200 < 64000 min), then silence. The pause threshold is
+    // reached after 6 quiet chunks, but no cut may happen before 4.0 s total.
+    let i: u64 = 0
+    while i < 12 {
+        assert s.feed(mk_tone(1600, 0.5)) is .None
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 27 {
+        assert s.feed(mk_silence(1600)) is .None
+        j += 1
+    }
+    // 28th quiet chunk: samples = 19200 + 28*1600 = 64000 = min_samples -> cut.
+    let cut = s.feed(mk_silence(1600))
+    assert cut is .Some(_)
+    if cut is .Some(seg) {
+        assert seg.pcm.len() == 64000
+    }
+}
+
+test "max segment cuts after the quietest chunk of the second half" {
+    let s = Segmenter.with_defaults()
+    // Groups of [tone, tone, tone, quiet] x 75 = 300 chunks: quiet runs stay
+    // under pause_samples (1600 < 9600), so only the max rule can cut. One
+    // quiet chunk (group 50, index 203) is quieter than the rest; the second
+    // half of levels starts at 150.
+    let outcome: Option<phonon.types.Segment> = .None
+    let g: u64 = 0
+    while g < 75 {
+        let i: u64 = 0
+        while i < 3 {
+            let r = s.feed(mk_tone(1600, 0.5))
+            assert r is .None
+            i += 1
+        }
+        let quiet_amp: f32 = if g == 50 { 0.001 } else { 0.002 }
+        let r = s.feed(mk_tone(1600, quiet_amp))
+        if g == 74 {
+            outcome = r
+        } else {
+            assert r is .None
+        }
+        g += 1
+    }
+    // 300 chunks; max hit at chunk 299 (samples 480000). Quietest of
+    // levels[150..300] is index 203, so the cut lands after chunk 203:
+    // 204 chunks = 326400 samples.
+    assert outcome is .Some(_)
+    if outcome is .Some(seg) {
+        assert seg.pcm.len() == 204 * 1600
+        assert seg.start_ms == 0
+        assert seg.end_ms == (204 * 1600 * 1000) / 16000
+    }
+    // The tail kept chunks[204..]: 96 chunks, first level is speech again.
+    assert s.chunks.len() == 96
+    assert s.levels[0] == 0.5
+    assert s.quiet_samples == 0
+}
+
+test "tiered segmenter stays silent during continuous speech" {
+    let t = TieredSegmenter.with_defaults()
+    let i: u64 = 0
+    while i < 30 {
+        let (final_cut, fine_cut) = t.feed(mk_tone(1600, 0.5))
+        assert final_cut is .None
+        assert fine_cut is .None
+        i += 1
+    }
+    assert t.final_offset() == 0
+    assert t.fine_offset() == 0
+}
+
+test "tiered: fine cuts at a 0.3 s pause while final waits" {
+    let t = TieredSegmenter.with_defaults()
+    // 2.1 s speech (33600 >= fine_min 32000).
+    let i: u64 = 0
+    while i < 21 {
+        let (fc, xc) = t.feed(mk_tone(1600, 0.5))
+        assert fc is .None
+        assert xc is .None
+        i += 1
+    }
+    // Fine pause = 4800 samples = 3 quiet chunks.
+    let j: u64 = 0
+    while j < 2 {
+        let (fc, xc) = t.feed(mk_silence(1600))
+        assert fc is .None
+        assert xc is .None
+        j += 1
+    }
+    let (final_cut, fine_cut) = t.feed(mk_silence(1600))
+    assert final_cut is .None
+    assert fine_cut is .Some(_)
+    if fine_cut is .Some(seg) {
+        // Fine buffer: 33600 + 4800 = 38400 samples, first cut -> base 0.
+        assert seg.pcm.len() == 38400
+        assert seg.start_ms == 0
+        assert seg.end_ms == (38400 * 1000) / 16000
+    }
+    // Offsets mirror Python: cumulative samples cut per level.
+    assert t.fine_offset() == 38400
+    assert t.final_offset() == 0
+}
+
+test "tiered: final cuts at a 1.0 s pause" {
+    let t = TieredSegmenter.with_defaults()
+    // 4.5 s speech (72000 >= final min 64000).
+    let i: u64 = 0
+    while i < 45 {
+        let (fc, xc) = t.feed(mk_tone(1600, 0.5))
+        assert fc is .None
+        assert xc is .None
+        i += 1
+    }
+    // Final pause = 16000 samples = 10 quiet chunks. The fine level cuts
+    // earlier (after 3); the final must wait for the full 1.0 s.
+    let j: u64 = 0
+    let fine_seen = false
+    while j < 9 {
+        let (fc, xc) = t.feed(mk_silence(1600))
+        assert fc is .None
+        if xc is .Some(_) {
+            fine_seen = true
+        }
+        j += 1
+    }
+    let (final_cut, _fine) = t.feed(mk_silence(1600))
+    assert final_cut is .Some(_)
+    if final_cut is .Some(seg) {
+        assert seg.pcm.len() == 72000 + 10 * 1600
+        assert seg.end_ms == (88000 * 1000) / 16000
+    }
+    assert fine_seen
+    assert t.final_offset() == 88000
+}
+
+test "window starts covered at its start" {
+    let w = Window.new(42)
+    assert w.start == 42
+    assert w.covered == 42
+    assert w.end is .None
+    assert w.text == ""
+    assert w.wanted is .None
+    assert w.words is .None
+}
+
+test "session buffers chunks and slices audio across boundaries" {
+    let s = Session.new(.None)
+    s.add(mk_tone(1600, 1.0))
+    s.add(mk_tone(1600, 2.0))
+    s.add(mk_tone(1600, 3.0))
+    assert s.samples == 4800
+    assert s.seconds() == 0.3
+
+    let whole0 = s.audio(0, 1600)
+    assert whole0.len() == 1600
+    assert whole0[0] == 1.0
+    assert whole0[1599] == 1.0
+
+    let mid = s.audio(800, 2400)
+    assert mid.len() == 1600
+    assert mid[0] == 1.0
+    assert mid[800] == 2.0
+
+    let tail = s.audio(3200, 4800)
+    assert tail.len() == 1600
+    assert tail[0] == 3.0
+
+    // Empty and out-of-range requests.
+    assert s.audio(4800, 4800).len() == 0
+    assert s.audio(5000, 6000).len() == 0
+    let empty = Session.new(.None)
+    assert empty.audio(0, 100).len() == 0
+}
+
+test "session texts join non-empty window texts with spaces" {
+    let s = Session.new(.None)
+    s.windows[0].text = "hello world"
+    assert s.text() == "hello world"
+    let w2 = Window.new(100)
+    s.windows.push(w2)
+    s.windows[1].text = "second"
+    assert s.text() == "hello world second"
+    s.windows.push(Window.new(200))
+    assert s.text() == "hello world second"
+    assert s.texts().len() == 3
+    assert s.texts()[1] == "second"
+}
+
+test "delete_audio removes the file and ignores missing ones" {
+    provide { std.sys.MemFs } {
+        try { std.sys.write_text("/a.pcm", "x")? } catch { std.sys.IoError { .. } => () }
+        let s = Session.new(.Some("/a.pcm"))
+        s.delete_audio()
+        assert !(std.sys.Fs.exists("/a.pcm") ?? false)
+        // Missing file: unlink(missing_ok=True) — no trap.
+        let s2 = Session.new(.Some("/gone.pcm"))
+        s2.delete_audio()
+        // No path at all: nothing to do.
+        let s3 = Session.new(.None)
+        s3.delete_audio()
+    }
+}
