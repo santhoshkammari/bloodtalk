@@ -9,22 +9,14 @@ namespace phonon.ffi
 //   ShiftMask=1 LockMask=2 ControlMask=4 Mod1Mask=8 Mod2Mask=16 Mod4Mask=64
 //   AnyModifier=32768 GrabModeAsync=1 KeyPress=2 KeyRelease=3.
 //
-// Skipped on purpose: XSetErrorHandler. A custom error handler needs
-// allow_callbacks in package.blood, which this package does not use.
-// Consequence: asynchronous BadAccess (someone else owns the grab) is NOT
-// detected by x11_grab_key; Xlib's default handler prints "Unable to grab
-// key ..." to stderr. Synchronous failures (NullPointer, BadAccess detected
-// before the request is queued) DO return non-zero from XGrabKey.
+// Shortcut conflicts: XGrabKey's return value says nothing (Xlib always returns
+// 1). When another program owns the shortcut the server answers later with a
+// BadAccess error, and Xlib's default reaction is to end the process. So
+// x11_connect installs phonon_x_error, which only counts errors on the
+// display, and x11_grab_key syncs and compares the count.
 //
-// Environmental finding (2026-12-29, this machine): libX11 here
-// (Ubuntu 2:1.8.7-1ubuntu0.1) ships XGrabKey/XUngrabKey that ALWAYS
-// return 1 (hardcoded), whatever the arguments. The request is still
-// queued, but only reaches the X server on the next flush — x11_grab_key
-// and x11_release_key already call XSync, so the grab/release DOES take
-// effect; only the returned bool is unreliable (always false here).
-// C-parity verified with a gcc probe (same status=1, same server-side
-// behaviour), so this is NOT a marshalling bug. Full evidence + what
-// u07/u11 should do: NOTES-u01.md.
+// A lost connection still ends the process (Xlib has no way back from it);
+// the recording's .pcm file is then transcribed at the next start.
 
 /// X11 event, C layout (192 bytes). Field names and offsets match
 /// XKeyPressedEvent/XKeyReleasedEvent; `type` is the event type
@@ -99,12 +91,54 @@ extern service xlib {
     fn x_default_screen(d: std.ffi.MutPtr<u8>) -> i32 = "XDefaultScreen"
     fn x_root_window(d: std.ffi.MutPtr<u8>, screen: i32) -> u64 = "XRootWindow"
     fn x_sync(d: std.ffi.MutPtr<u8>, discard: i32) = "XSync"
+    @c_symbol("phonon_x_error")
+    fn x_error_callback() -> std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> i32>;
+    fn x_set_error_handler(handler: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.MutPtr<u8>) -> i32>) -> u64 = "XSetErrorHandler"
+    fn x_save_context(d: std.ffi.MutPtr<u8>, id: u64, context: i32, data: u64) -> i32 = "XSaveContext"
+    fn x_find_context(d: std.ffi.MutPtr<u8>, id: u64, context: i32, mut data: ErrorCount) -> i32 = "XFindContext"
+    fn x_query_keymap(d: std.ffi.MutPtr<u8>, mut keys: KeyMap) -> i32 = "XQueryKeymap"
+}
+
+/// Which keys are down: one bit per keycode.
+@repr(C)
+@derive(Copy)
+pub struct KeyMap { pub bits: [u8; 32] }
+
+/// The number of X errors so far, kept in Xlib's per-display table because an
+/// error callback has nowhere else to put it.
+@repr(C)
+@derive(Copy)
+pub struct ErrorCount { pub count: u64 }
+
+const ERROR_SLOT: i32 = 0x50484f4e
+
+/// Called by Xlib for every X error.
+@c_fn("phonon_x_error")
+pub fn phonon_x_error(d: std.ffi.MutPtr<u8>, _event: std.ffi.MutPtr<u8>) -> i32 {
+    provide { xlib } {
+        let _ = xlib.x_save_context(d, 0, ERROR_SLOT, x11_error_count(d) + 1)
+    }
+    0
+}
+
+/// Errors the server has reported on this connection.
+pub fn x11_error_count(d: std.ffi.MutPtr<u8>) -> u64 needs { xlib } {
+    let slot = ErrorCount { count: 0 }
+    let _ = xlib.x_find_context(d, 0, ERROR_SLOT, mut slot)
+    slot.count
+}
+
+/// Whether the key is physically down. Auto-repeat sends release and press
+/// pairs while a key is held, so a release event alone proves nothing.
+pub fn x11_key_down(d: std.ffi.MutPtr<u8>, keycode: u32) -> bool needs { xlib } {
+    let keys = KeyMap { bits: [0; 32] }
+    let _ = xlib.x_query_keymap(d, mut keys)
+    (keys.bits[(keycode / 8).to_u64()].to_u32() >> (keycode % 8)) & 1 == 1
 }
 
 // libc helpers, kept separate from the X11 lib so the two are easy to read.
 extern service clib {
     fn sys_poll(mut fds: PollFd, nfds: u64, timeout: i32) -> i32 = "poll"
-    fn sys_recv(fd: i32, mut buf: [u8], flags: i32) -> i64 = "recv"
 }
 
 /// Connect to the X server named by $DISPLAY. None when the server is
@@ -115,6 +149,7 @@ pub fn x11_connect() -> Option<std.ffi.MutPtr<u8>> needs { xlib } {
     if d.is_null() {
         return Option.None
     }
+    let _ = xlib.x_set_error_handler(xlib.x_error_callback())
     return Option.Some(d)
 }
 
@@ -135,7 +170,7 @@ pub fn x11_root(d: std.ffi.MutPtr<u8>) -> u64 needs { xlib } {
 }
 
 /// The socket file descriptor behind the connection, for poll in
-/// x11_event_read (dictate.py uses XConnectionNumber the same way).
+/// x11_next_event.
 pub fn x11_connection_number(d: std.ffi.MutPtr<u8>) -> i32 needs { xlib } {
     return xlib.x_connection_number(d)
 }
@@ -235,25 +270,22 @@ pub fn x11_keysym_to_keycode(d: std.ffi.MutPtr<u8>, name: str) -> Option<u32>
     }
 }
 
-/// Grab `keycode` on the root window under all four lock variants, with
-/// owner_events=True and GrabModeAsync (dictate.py grab_hotkey). True when
-/// every XGrabKey call returned 0 synchronously. Async BadAccess (another
-/// client owns the grab) is not detectable here — see the header note.
-/// On machines whose libX11 XGrabKey is broken (always returns 1 — see
-/// NOTES-u01.md) this returns false even though the XSync below still
-/// delivers the grab to the server, so the hotkey works but the bool lies.
-pub fn x11_grab_key(d: std.ffi.MutPtr<u8>, keycode: u32, modifiers: u32) -> bool
-    needs { xlib } {
+/// Grab `keycode` on the root window under all four lock variants. False when
+/// another program owns the shortcut; nothing stays grabbed then.
+pub fn x11_grab_key(d: std.ffi.MutPtr<u8>, keycode: u32, modifiers: u32) -> bool needs { xlib } {
     let root = x11_root(d)
-    let grabbed = true
+    xlib.x_sync(d, 0)
+    let before = x11_error_count(d)
     for m in x11_lock_variants(modifiers) {
-        let status = xlib.x_grab_key(d, keycode.to_i32(), m, root, 1, 1, 1)
-        if status != 0 {
-            grabbed = false
-        }
+        let _ = xlib.x_grab_key(d, keycode.to_i32(), m, root, 1, 1, 1)
     }
     xlib.x_sync(d, 0)
-    return grabbed
+    if x11_error_count(d) == before { return true }
+    for m in x11_lock_variants(modifiers) {
+        let _ = xlib.x_ungrab_key(d, keycode.to_i32(), m, root)
+    }
+    xlib.x_sync(d, 0)
+    false
 }
 
 /// Release the grab on `keycode` under AnyModifier (dictate.py grab_hotkey
@@ -264,52 +296,19 @@ pub fn x11_release_key(d: std.ffi.MutPtr<u8>, keycode: u32) needs { xlib } {
     xlib.x_sync(d, 0)
 }
 
-/// Block until the next X event arrives and return it; None when the
-/// connection died (poll error/hangup/invalid, or EOF on the socket).
-/// Mirrors dictate.py's x11_worker read loop: drain Xlib's queue first
-/// (XPending), else poll the connection fd, then peek one byte (MSG_PEEK)
-/// so a dead server is told apart from a pending event.
-pub fn x11_event_read(d: std.ffi.MutPtr<u8>) -> Option<XEvent> needs { xlib, clib } {
-    let fd = xlib.x_connection_number(d)
-    loop {
-        if xlib.x_pending(d) > 0 {
-            let ev = blank_xevent()
-            xlib.x_next_event(d, mut ev)
-            return Option.Some(ev)
-        }
-        let fds = PollFd { fd: fd, events: 1, revents: 0 }
-        let ready = clib.sys_poll(mut fds, 1, -1)
-        if ready <= 0 {
-            return Option.None
-        }
-        let revents = fds.revents
-        if revents & 8 != 0 {
-            return Option.None // POLLERR
-        }
-        if revents & 16 != 0 {
-            return Option.None // POLLHUP
-        }
-        if revents & 32 != 0 {
-            return Option.None // POLLNVAL
-        }
-        let peek: [u8; 1] = [0]
-        let n = clib.sys_recv(fd, mut peek, 66) // MSG_PEEK | MSG_DONTWAIT
-        if n == 0 {
-            return Option.None // server closed the connection
-        }
-        if n > 0 {
-            let ev = blank_xevent()
-            xlib.x_next_event(d, mut ev)
-            return Option.Some(ev)
-        }
-        // n < 0: EAGAIN/EINTR race, lost the byte to another reader path;
-        // fall through and poll again.
+/// The next X event, or None when none came within `timeout_ms`.
+pub fn x11_next_event(d: std.ffi.MutPtr<u8>, timeout_ms: i32) -> Option<XEvent> needs { xlib, clib } {
+    if xlib.x_pending(d) == 0 {
+        let fds = PollFd { fd: xlib.x_connection_number(d), events: 1, revents: 0 }
+        let _ = clib.sys_poll(mut fds, 1, timeout_ms)
+        if xlib.x_pending(d) == 0 { return .None }
     }
+    let ev = blank_xevent()
+    xlib.x_next_event(d, mut ev)
+    .Some(ev)
 }
 
 // ---------------------------------------------------------------- tests
-// Pure tests need no display. The live test runs only with
-// PHONON_X11_LIVE=1 and a real X server.
 
 test "modifier masks match x11 constants" {
     assert x11_modifier_mask(["ctrl", "alt"]) is .Some(12)
@@ -359,69 +358,22 @@ test "pollfd matches the c layout size" {
     assert std.mem.size_of<PollFd>() == 8
 }
 
-// ---------------------------------------------------- FFI-gated tests
-// The two tests below provide the local C services (clib / xlib), which
-// `blood check` refuses until package.blood declares the `ffi` capability
-// (edit forbidden for workers). Exact snippet + restore instructions:
-// NOTES-u01.md. Uncomment both once the field is in; everything else in
-// this file is pure and runs everywhere.
-
-// test "poll and recv reject a bad fd" {
-//     provide { clib } {
-//         // fd=-1 is silently skipped by poll(2) (r=0, no revents); an
-//         // out-of-range fd >= 0 gets POLLNVAL (verified in C).
-//         let fds = PollFd { fd: 999999, events: 1, revents: 0 }
-//         let ready = clib.sys_poll(mut fds, 1, 0)
-//         assert ready == 1
-//         assert fds.revents & 32 != 0 // POLLNVAL
-//         let peek: [u8; 1] = [0]
-//         let n = clib.sys_recv(-1, mut peek, 66)
-//         assert n < 0 // EBADF
-//     }
-// }
-
-// Live test: needs a real X server. Uses ctrl+alt+space (mask 12) — never
-// ctrl+space, which the user's own phonon instance may own — and releases
-// the grab immediately. Event injection is deliberately NOT tested here:
-// u11 owns end-to-end and should use XTestFakeKeyEvent (libXtst) or
-// xdotool to synthesize key events.
-// On a machine with broken libX11 XGrabKey (NOTES-u01.md) this reports
-// "grab-failed" with a healthy X server — environmental, C-parity proven.
-//
-// test "live x11 connect grab and release" {
-//     provide { std.sys.SystemEnv, xlib } {
-//         let live = std.os.env("PHONON_X11_LIVE") ?? ""
-//         if live != "1" {
-//             return
-//         }
-//         let outcome = try {
-//             let d = match x11_connect() {
-//                 .Some(disp) => disp,
-//                 .None => std.ffi.MutPtr.null<u8>(),
-//             }
-//             if d.is_null() {
-//                 "no-display"
-//             } else if x11_root(d) == 0 {
-//                 "no-root"
-//             } else {
-//                 let keycode = match x11_keysym_to_keycode(d, "space")? {
-//                     .Some(k) => k,
-//                     .None => 0,
-//                 }
-//                 let grabbed = x11_grab_key(d, keycode, x11_modifier_mask(["ctrl", "alt"]) ?? 0)
-//                 x11_release_key(d, keycode)
-//                 x11_close(d)
-//                 if keycode == 0 {
-//                     "no-keycode"
-//                 } else if grabbed {
-//                     "ok"
-//                 } else {
-//                     "grab-failed"
-//                 }
-//             }
-//         } catch {
-//             std.Malformed { .. } => "malformed"
-//         }
-//         assert outcome == "ok"
-//     }
-// }
+// Needs a real X server: run under Xvfb with PHONON_X11_LIVE=1.
+test "a shortcut owned by another program is refused and freed" {
+    provide { std.sys.SystemEnv, xlib, clib } {
+        if (std.sys.Env.var("PHONON_X11_LIVE") ?? "") != "1" { return }
+        let .Some(a) = x11_connect() else { assert false; return }
+        let .Some(b) = x11_connect() else { assert false; return }
+        let code = x11_keysym_to_keycode(a, "space")? ?? 0
+        assert code != 0
+        assert x11_grab_key(a, code, 12)
+        assert !x11_grab_key(b, code, 12)
+        assert x11_error_count(b) > 0 && x11_error_count(a) == 0
+        x11_release_key(a, code)
+        assert x11_grab_key(b, code, 12)
+        assert !x11_key_down(a, code)
+        assert x11_next_event(a, 10).is_none()
+        x11_close(a)
+        x11_close(b)
+    }
+}
