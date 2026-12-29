@@ -6,9 +6,8 @@ namespace phonon.modules
 // Stored as a small JSON file under the XDG config directory.
 //
 // Deviations from the reference, all deliberate:
-// - save writes "<target>.tmp" then renames it (atomic), but skips the
-//   reference's unique temp name, chmod 0600 and fsync: Blood's std has no
-//   chmod here and the file lives in the user's own config directory.
+// - save writes "<target>.tmp" (0600, synced) then renames it over the
+//   target; the reference uses a unique temporary name.
 // - load does not coerce numeric strings to floats (Python float("0.4")
 //   works); std.json.as_f64 rejects strings, so such a field keeps its
 //   default. Pathological input only.
@@ -16,8 +15,6 @@ namespace phonon.modules
 //   (rejects strings, bools and floats), so those keep the default (None).
 // - JSON output keeps non-ASCII text as UTF-8 instead of Python's
 //   \uXXXX escaping; control bytes < 0x20 are escaped as \u00XX.
-// - hotkey is stored as-is here (no normalisation); milestone 2 of u07
-//   wires in hotkeys.normalise once that module exists.
 
 /// Engine launch options, mirroring dictate.py's flags (app_settings.py
 /// AppSettings). Field order matches as_dict / the JSON file layout.
@@ -128,11 +125,8 @@ priv fn settings_from_json(text: str) -> AppSettings fails { std.json.Bad } {
     if device is .Some(n) {
         st.device = if n >= 0 { .Some(n) } else { .None }
     }
-    // TODO(u07 milestone 2): Python normalises the hotkey here
-    // (hotkey.normalise); wire hotkeys.hotkey_normalise in when it exists.
-    let hotkey = settings_str_field(doc, "hotkey")
-    if hotkey is .Some(h) {
-        st.hotkey = h
+    if settings_str_field(doc, "hotkey") is .Some(h) {
+        st.hotkey = try { hotkey_normalise(h)? } catch { _ => HOTKEY_DEFAULT }
     }
     st
 }
@@ -226,9 +220,7 @@ pub fn settings_save(st: AppSettings, path: Option<str>) -> str needs { std.sys.
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent)?
     }
-    let tmp = "${target}.tmp"
-    std.sys.Fs.write(tmp, std.bytes.of_str(settings_to_json(st)))?
-    std.sys.Fs.rename(tmp, target)?
+    private_write(target, "${target}.tmp", std.bytes.of_str(settings_to_json(st)))?
     target
 }
 
@@ -264,8 +256,13 @@ test "defaults match the python dataclass" {
     assert st.hotkey == "ctrl+space"
 }
 
-test "round trip through memfs" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
+test "round trip on disk" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/phonon-settings-${std.sys.Clock.wall().ns}"
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        std.sys.Fs.make_dir_all("${dir}/phonon-dictation")?
+        // a leftover from a crash must not block saving
+        std.sys.Fs.write("${dir}/phonon-dictation/app.json.tmp", std.bytes.of_str("junk"))?
         let st = AppSettings {
             model: "cohere-transcribe-2.0-nano",
             tap_sec: 0.7,
@@ -276,8 +273,8 @@ test "round trip through memfs" {
             device: .Some(3),
             hotkey: "ctrl+space",
         }
-        let path = settings_save(st, .Some("/cfg/phonon-dictation/app.json"))?
-        assert path == "/cfg/phonon-dictation/app.json"
+        let path = settings_save(st, .Some("${dir}/phonon-dictation/app.json"))?
+        assert path == "${dir}/phonon-dictation/app.json"
         let back = settings_load(.Some(path))
         assert back.model == st.model
         assert back.tap_sec == st.tap_sec
@@ -287,8 +284,9 @@ test "round trip through memfs" {
         assert back.hud == st.hud
         assert back.device == st.device
         assert back.hotkey == st.hotkey
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
         // no temp file left behind
-        assert !std.sys.Fs.exists("/cfg/phonon-dictation/app.json.tmp")?
+        assert !std.sys.Fs.exists("${dir}/phonon-dictation/app.json.tmp")?
     }
 }
 

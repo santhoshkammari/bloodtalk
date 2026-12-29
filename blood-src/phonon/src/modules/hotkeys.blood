@@ -1,0 +1,175 @@
+namespace phonon.modules
+
+// The dictation shortcut: one canonical text form, shared by the settings
+// window and the engine (port of hotkey.py). Canonical form is lower case,
+// modifiers first and in a fixed order: "ctrl+space", "f9", "alt+shift+d".
+
+pub const HOTKEY_DEFAULT: str = "ctrl+space"
+
+@derive(Eq, Show)
+pub enum HotkeyError {
+    pub Empty,
+    pub UnknownModifier { name: str },
+    pub UnknownKey { name: str },
+}
+
+pub fn hotkey_error_text(e: HotkeyError) -> str {
+    match e {
+        .Empty => "empty shortcut",
+        .UnknownModifier { name } => "unknown modifier: '${name}'",
+        .UnknownKey { name } => "unknown key: '${name}'",
+    }
+}
+
+priv fn hotkey_modifier(name: str) -> Option<str> {
+    match name {
+        "ctrl" | "control" => .Some("ctrl"),
+        "alt" | "option" | "opt" => .Some("alt"),
+        "shift" => .Some("shift"),
+        "super" | "meta" | "win" | "windows" | "cmd" | "command" => .Some("super"),
+        _ => .None,
+    }
+}
+
+priv fn hotkey_alias(name: str) -> Option<str> {
+    match name {
+        "enter" => .Some("return"),
+        "esc" => .Some("escape"),
+        "del" => .Some("delete"),
+        "ins" => .Some("insert"),
+        "pageup" | "pgup" => .Some("prior"),
+        "pagedown" | "pgdn" => .Some("next"),
+        "printscreen" | "prtsc" => .Some("print"),
+        "scrolllock" => .Some("scroll_lock"),
+        "capslock" => .Some("caps_lock"),
+        "numlock" => .Some("num_lock"),
+        "," => .Some("comma"),
+        "." => .Some("period"),
+        "/" => .Some("slash"),
+        ";" => .Some("semicolon"),
+        "'" => .Some("apostrophe"),
+        "`" => .Some("grave"),
+        "-" => .Some("minus"),
+        "=" => .Some("equal"),
+        "[" => .Some("bracketleft"),
+        "]" => .Some("bracketright"),
+        "\\" => .Some("backslash"),
+        _ => .None,
+    }
+}
+
+/// "f1" to "f24", without leading zeros.
+priv fn hotkey_is_function(name: str) -> bool {
+    for n in 1..25 {
+        if name == "f${n}" { return true }
+    }
+    false
+}
+
+priv fn hotkey_key(name: str) -> str fails { HotkeyError } {
+    if phonon.ffi.x11_keysym_name(name) is .Some(_) { return name.clone() }
+    if hotkey_alias(name) is .Some(key) { return key }
+    let raw = std.bytes.of_str(name)
+    if raw.len() == 1 && (std.text.is_ascii_lower(raw[0]) || (raw[0] >= 48 && raw[0] <= 57)) {
+        return name.clone()
+    }
+    if hotkey_is_function(name) { return name.clone() }
+    fail HotkeyError.UnknownKey { name: name.clone() }
+}
+
+/// Canonical modifiers and canonical key name of a shortcut.
+pub fn hotkey_parse(text: str) -> phonon.types.HotkeySpec fails { HotkeyError } {
+    let parts: Vec<str> = []
+    for part in text.split("+") {
+        let p = std.text.trim(std.text.lower(part))
+        if p.len() > 0 { parts.push(p.clone()) }
+    }
+    if parts.len() == 0 { fail HotkeyError.Empty }
+    let held: Vec<str> = []
+    for i in 0..parts.len() - 1 {
+        match hotkey_modifier(parts[i]) {
+            .Some(m) => held.push(m),
+            .None => fail HotkeyError.UnknownModifier { name: parts[i].clone() },
+        }
+    }
+    let key = hotkey_key(parts[parts.len() - 1])?
+    let modifiers: Vec<str> = []
+    for m in ["ctrl", "alt", "shift", "super"] {
+        if held.contains(m) { modifiers.push(m.clone()) }
+    }
+    phonon.types.HotkeySpec { modifiers, key }
+}
+
+/// "Ctrl + Space" -> "ctrl+space".
+pub fn hotkey_normalise(text: str) -> str fails { HotkeyError } {
+    let spec = hotkey_parse(text)?
+    let names = spec.modifiers.clone()
+    names.push(spec.key.clone())
+    std.text.join(names, "+")
+}
+
+/// The X11 keysym name of a canonical key ("space", "Return", "F9", "d").
+pub fn hotkey_keysym(key: str) -> str {
+    match phonon.ffi.x11_keysym_name(key) {
+        .Some(name) => name,
+        .None => if key.len() > 1 { std.text.upper(key) } else { key.clone() },
+    }
+}
+
+/// The way a person writes a canonical key: "return" -> "Enter".
+pub fn hotkey_key_label(key: str) -> str {
+    match key {
+        "return" => "Enter",
+        "escape" => "Esc",
+        "prior" => "PageUp",
+        "next" => "PageDown",
+        "bracketleft" => "[",
+        "bracketright" => "]",
+        "scroll_lock" => "ScrollLock",
+        "caps_lock" => "CapsLock",
+        "num_lock" => "NumLock",
+        _ => if hotkey_is_function(key) || key.len() == 1 { std.text.upper(key) } else { hotkey_capital(key) },
+    }
+}
+
+priv fn hotkey_capital(word: str) -> str {
+    "${std.text.upper(word[0..1])}${word[1..word.len()]}"
+}
+
+/// "ctrl+space" -> "Ctrl+Space", for menus, hints and the log.
+pub fn hotkey_label(text: str) -> str fails { HotkeyError } {
+    let spec = hotkey_parse(text)?
+    let names: Vec<str> = []
+    for m in spec.modifiers { names.push(hotkey_capital(m)) }
+    names.push(hotkey_key_label(spec.key))
+    std.text.join(names, "+")
+}
+
+// ---------------------------------------------------------------- tests
+
+test "shortcuts have one canonical form" {
+    let cases = [
+        ("Ctrl + Space", "ctrl+space", "space", "Ctrl+Space"),
+        ("f9", "f9", "F9", "F9"),
+        ("SHIFT+option+D", "alt+shift+d", "d", "Alt+Shift+D"),
+        ("Meta+Return", "super+return", "Return", "Super+Enter"),
+        ("control+ctrl+pgup", "ctrl+prior", "Prior", "Ctrl+PageUp"),
+        ("alt+[", "alt+bracketleft", "bracketleft", "Alt+["),
+        ("ctrl+scrolllock", "ctrl+scroll_lock", "Scroll_Lock", "Ctrl+ScrollLock"),
+        ("ctrl++5", "ctrl+5", "5", "Ctrl+5"),
+        ("cmd+backspace", "super+backspace", "BackSpace", "Super+Backspace"),
+    ]
+    for (text, canonical, keysym, label) in cases {
+        std.test.assert_eq(text, hotkey_normalise(text)?, canonical)
+        std.test.assert_eq(text, hotkey_keysym(hotkey_parse(text)?.key), keysym)
+        std.test.assert_eq(text, hotkey_label(text)?, label)
+    }
+}
+
+test "shortcuts that cannot be used are refused" {
+    for text in ["", " + ", "ctrl+", "hyper+a", "ctrl+f25", "ctrl+f0", "ctrl+f01", "ctrl+spacebar", "é"] {
+        let got = try { hotkey_normalise(text)? } catch { e => hotkey_error_text(e) }
+        // "ctrl+" is the key "ctrl", which is a modifier and not a key.
+        assert got == "empty shortcut" || got.starts_with("unknown ")
+    }
+}
