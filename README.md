@@ -10,7 +10,7 @@
 
 <p align="center"><img src="docs/demo.gif" width="880" alt="F9 is held while a voice speaks; when it is let go, the sentence appears in a text window"></p>
 
-<p align="center"><b>0.14 s</b> usual wait · <b>1 MB</b> program · no GPU, no cloud, no account, no Python</p>
+<p align="center"><b>0.14 s</b> usual wait (with AVX-512; about 1 s without) · <b>1 MB</b> program · no GPU, no cloud, no account, no Python</p>
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/santhoshkammari/bloodtalk/main/install.sh | bash
@@ -67,7 +67,7 @@ on a laptop i5-1135G7 with 8 threads, December 2026.
 - The waits come from 10 recordings (9 for fast speech) played in real time. Trust the size of the gap, not the last digit.
 - Decoding itself is only about 1.2× faster, because Python already used well-tuned C for the heavy maths.
 - These need AVX-512 VNNI (Intel since 2019 in many laptops, AMD since Zen 4). With only AVX2 the text is the same and decoding takes about
-  three times as long, roughly 8× real time.
+  three times as long, roughly 8× real time: expect to wait 0.7 to 1.5 s after you let go.
 
 ## How it works
 
