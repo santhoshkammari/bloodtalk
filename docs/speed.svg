@@ -1,32 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="230" viewBox="0 0 880 230" role="img" aria-labelledby="title desc">
-  <title id="title">Release to text latency</title>
-  <desc id="desc">Median delay from releasing the key to the decoded text: 2.96 seconds in v1, 0.25 seconds in v2.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="270" viewBox="0 0 880 270" role="img" aria-labelledby="t d">
+  <title id="t">Phonon Blood against the Python app</title>
+  <desc id="d">Longest wait after letting go of the key: 0.32 seconds in Blood, 1.06 seconds in Python. Peak memory: 456 MB in Blood, 1,015 MB in Python.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .eyebrow { fill: #7d8590; font-size: 12px; letter-spacing: 1.6px; font-weight: 600; }
-    .row { fill: #8b949e; font-size: 14px; }
-    .value { fill: #8b949e; font-size: 14px; font-variant-numeric: tabular-nums; }
-    .value-hi { fill: #e0723c; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .note { fill: #7d8590; font-size: 12.5px; }
-    .track { fill: #7d8590; opacity: 0.14; }
-    .bar-old { fill: #6e7681; opacity: 0.75; }
-    .bar-new { fill: #c2703f; }
-    .axis { stroke: #7d8590; stroke-opacity: 0.25; stroke-width: 1; }
+    text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #989089; font-size: 14px }
+    .h { fill: #edece7; font-size: 21px; font-weight: 700 }
+    .p { fill: #edece7; font-weight: 600 }
+    .b { fill: #ff4057; font-weight: 700 }
+    .n { font-size: 12px }
   </style>
-
-  <text class="eyebrow" x="40" y="38">MEDIAN RELEASE → TEXT ON SCREEN</text>
-  <text class="note" x="40" y="58">34 one-minute TED dictations · Phonon-2 on 8 CPU threads of an i5-1135G7</text>
-
-  <text class="row" x="40" y="104">v1  decode after release</text>
-  <rect class="track" x="260" y="88" width="500" height="22" rx="4"/>
-  <rect class="bar-old" x="260" y="88" width="500" height="22" rx="4"/>
-  <text class="value" x="776" y="104">2.96 s</text>
-
-  <text class="row" x="40" y="148">v2  decode while you speak</text>
-  <rect class="track" x="260" y="132" width="500" height="22" rx="4"/>
-  <rect class="bar-new" x="260" y="132" width="42" height="22" rx="4"/>
-  <text class="value-hi" x="776" y="148">0.25 s</text>
-
-  <line class="axis" x1="40" y1="180" x2="840" y2="180"/>
-  <text class="note" x="40" y="203">~22× realtime on CPU · 2.91% WER · 1.2 GB RAM · no GPU, no cloud</text>
+  <rect width="880" height="270" rx="12" fill="#0a0a0a"/>
+  <text class="h" x="32" y="44">Same model: longest wait 3.3× shorter, memory 2.2× smaller</text>
+  <text class="p" x="32" y="92">Longest wait after you let go (seconds)</text>
+  <text x="32" y="129">Blood</text>
+  <rect x="92" y="112" width="79" height="26" rx="4" fill="#dc1f3a"/>
+  <text class="b" x="181" y="130">0.32</text>
+  <text x="32" y="171">Python</text>
+  <rect x="92" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
+  <text x="362" y="172">1.06</text>
+  <text class="p" x="456" y="92">Peak memory (MB)</text>
+  <text x="456" y="129">Blood</text>
+  <rect x="516" y="112" width="117" height="26" rx="4" fill="#dc1f3a"/>
+  <text class="b" x="643" y="130">456</text>
+  <text x="456" y="171">Python</text>
+  <rect x="516" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
+  <text x="786" y="172">1,015</text>
+  <text class="n" x="32" y="238">Live dictation, 481 s of LibriSpeech speech in 10 recordings, played in real time · i5-1135G7, 8 threads, no GPU · Dec 2026</text>
 </svg>

@@ -1,0 +1,156 @@
+namespace phonon.ffi
+
+// u02: live mic capture. Spawns `arecord -f S16_LE -r <rate> -c <channels> -t raw`
+// and streams its raw PCM stdout, converting 16-bit little-endian samples to
+// f32 in [-1, 1]. Behavioral reference: the Python app, branch `python`, dictate.py on_audio
+// (sounddevice InputStream, 16 kHz mono float32, blocksize 1600 = 100 ms).
+
+/// Why capture could not start.
+pub enum AudioError {
+    /// The capture tool is not on PATH.
+    pub MissingTool { tool: str }
+}
+
+/// A live capture: an arecord child plus buffered, not-yet-converted PCM bytes.
+pub struct CaptureHandle {
+    priv child: std.sys.IoChild,
+    priv channels: u32,
+    priv pending: std.bytes.Bytes,
+}
+
+/// Spawn arecord for live capture at `rate` Hz with `channels` channels and
+/// stream raw S16_LE PCM, from the ALSA device `device` or the default one.
+/// Fails with AudioError.MissingTool when arecord is
+/// not installed, or with std.sys.IoError when the spawn fails.
+pub fn audio_start_capture(rate: u32, channels: u32, device: Option<str>) -> CaptureHandle
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { AudioError, std.sys.IoError }
+{
+    if std.sys.which("arecord", std.sys.WhichMode.BinaryOnly).is_none() {
+        fail AudioError.MissingTool { tool: "arecord" }
+    }
+    let cmd = std.sys.command("arecord")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "S16_LE")
+    std.sys.arg(mut cmd, "-r")
+    std.sys.arg(mut cmd, "$rate")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "$channels")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "raw")
+    // Deliver every 25 ms; the default of 125 ms would add to every release.
+    std.sys.arg(mut cmd, "-F")
+    std.sys.arg(mut cmd, "25000")
+    std.sys.arg(mut cmd, "-B")
+    std.sys.arg(mut cmd, "500000")
+    if device is .Some(name) {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, name)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        // arecord must die with this program, whatever ends it
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    CaptureHandle { child: child, channels: channels, pending: std.bytes.Bytes.new() }
+}
+
+/// Read `samples` frames of S16_LE PCM from the capture and convert to f32 in
+/// [-1, 1]. Partial pipe reads are buffered inside the handle. Returns fewer
+/// than `samples` floats only when the stream has ended (arecord exited or
+/// died); an empty result means the stream is fully drained.
+pub fn audio_read_chunk(mut h: CaptureHandle, samples: u32) -> Vec<f32>
+    fails { std.sys.IoError }
+{
+    let need: u64 = samples.to_u64() * 2 * h.channels.to_u64()
+    while h.pending.len() < need {
+        let got = std.sys.IoChild.read_stdout_some(mut h.child, mut h.pending)?
+        if got == 0 { break }
+    }
+    let take = std.num.min(h.pending.len(), need)
+    let out = pcm16_to_f32(h.pending.view_of()[0..take])
+    if take == h.pending.len() {
+        h.pending.clear()
+    } else {
+        let rest = h.pending.view_of()[take..h.pending.len()]
+        let kept = std.bytes.Bytes.new()
+        kept.push_bytes(rest)
+        h.pending = kept
+    }
+    out
+}
+
+/// Kill the arecord child, drain its pipes and reap it.
+pub fn audio_stop(move h: CaptureHandle) needs { std.sys.Process } fails { std.sys.IoError } {
+    let pid = std.sys.IoChild.pid(h.child).to_u64()
+    // The child may have exited on its own; a failed kill is not an error here.
+    std.sys.Process.kill(pid, std.sys.SIGKILL) ?? ()
+    let _exit = std.sys.IoChild.wait(move h.child)?
+}
+
+/// Convert S16_LE bytes to f32 in [-1, 1] (sample / 32768). An odd trailing
+/// byte is ignored; whole 16-bit pairs only.
+priv fn pcm16_to_f32(bytes: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let lo = bytes[i].to_u16()
+        let hi = bytes[i + 1].to_u16()
+        let raw: u16 = lo + (hi * 256)
+        let v: i16 = raw.to_i16()
+        out.push(v.to_f32() / 32768.0)
+        i = i + 2
+    }
+    out
+}
+
+test "converts s16 le bytes to f32 in range" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x40)
+    b.push_byte(0x00)
+    b.push_byte(0x00)
+    b.push_byte(0x80)
+    b.push_byte(0xff)
+    b.push_byte(0x7f)
+    let got = pcm16_to_f32(b.view_of())
+    let scale: f32 = 32768.0
+    assert got.len() == 3
+    assert got[0] == 64.0 / scale
+    assert got[1] == -1.0
+    assert got[2] == 32767.0 / scale
+}
+
+test "odd trailing byte is ignored" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x01)
+    b.push_byte(0x00)
+    b.push_byte(0xff)
+    let got = pcm16_to_f32(b.view_of())
+    let scale: f32 = 32768.0
+    assert got.len() == 1
+    assert got[0] == 1.0 / scale
+}
+
+test "empty bytes convert to no samples" {
+    let b = std.bytes.Bytes.new()
+    assert pcm16_to_f32(b.view_of()).len() == 0
+}
+
+test "missing arecord fails with a clear error" {
+    // Env.Empty hides PATH: arecord cannot be found, on any machine.
+    provide { std.sys.Env.Empty, std.sys.Fs.Empty, std.sys.SystemProcess } {
+        let outcome = try {
+            let _h = audio_start_capture(16000, 1, .None)?
+            audio_stop(move _h)?
+            "started"
+        } catch {
+            AudioError.MissingTool { .. } => "missing"
+            std.sys.IoError { .. } => "io"
+        }
+        assert outcome == "missing"
+    }
+}

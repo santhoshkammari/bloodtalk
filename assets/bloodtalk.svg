@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Bloodtalk</title>
+  <defs>
+    <radialGradient id="g" cx="40%" cy="62%" r="62%">
+      <stop offset="0" stop-color="#f02a49"/>
+      <stop offset="1" stop-color="#c4142f"/>
+    </radialGradient>
+    <!-- the rough edge of a stamped print -->
+    <filter id="rough" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency=".045" numOctaves="3" seed="7"/>
+      <feDisplacementMap in="SourceGraphic" scale="9" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#0a0a0a"/>
+  <rect x="18" y="18" width="476" height="476" rx="106" fill="none" stroke="#2f2727" stroke-width="4"/>
+  <g filter="url(#rough)">
+    <path fill="url(#g)" d="M256 62C250 122 128 206 128 312a128 128 0 0 0 256 0C384 206 262 122 256 62Z"/>
+    <!-- a voice, cut out of the drop -->
+    <g fill="#0a0a0a">
+      <rect x="169" y="290" width="22" height="50" rx="11"/>
+      <rect x="207" y="256" width="22" height="118" rx="11"/>
+      <rect x="245" y="222" width="22" height="186" rx="11"/>
+      <rect x="283" y="264" width="22" height="102" rx="11"/>
+      <rect x="321" y="290" width="22" height="50" rx="11"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,372 @@
+namespace phonon.modules
+
+// u07: app settings — port of the Python app, branch `python`, app_settings.py.
+// The window writes them; the engine reads them when it starts.
+// Stored as a small JSON file under the XDG config directory.
+//
+// Deviations from the reference, all deliberate:
+// - save writes "<target>.tmp" (0600, synced) then renames it over the
+//   target; the reference uses a unique temporary name.
+// - load does not coerce numeric strings to floats (Python float("0.4")
+//   works); std.json.as_f64 rejects strings, so such a field keeps its
+//   default. Pathological input only.
+// - device is the name arecord uses, not a sounddevice index.
+// - JSON output keeps non-ASCII text as UTF-8 instead of Python's
+//   \uXXXX escaping; control bytes < 0x20 are escaped as \u00XX.
+
+/// Engine launch options, mirroring dictate.py's flags (app_settings.py
+/// AppSettings). Field order matches as_dict / the JSON file layout.
+pub struct AppSettings {
+    pub model: str,
+    pub tap_sec: f64,
+    pub pause_sec: f64,
+    pub fine_pause_sec: f64,
+    pub insert: str,
+    pub hud: bool,
+    /// An ALSA device name such as plughw:1,0; None = the system default.
+    pub device: Option<str>,
+    /// Any single key plus modifiers, e.g. ctrl+space.
+    pub hotkey: str,
+}
+
+// Default settings, matching the AppSettings dataclass defaults.
+pub fn settings_default() -> AppSettings {
+    AppSettings {
+        model: "phonon-2.5-en",
+        tap_sec: 0.4,
+        pause_sec: 1.0,
+        fine_pause_sec: 0.3,
+        insert: "paste",
+        hud: true,
+        device: .None,
+        hotkey: "f9",
+    }
+}
+
+// ---------------------------------------------------------------- paths
+
+/// $XDG_CONFIG_HOME/bloodtalk (or ~/.config/bloodtalk).
+/// Python: config_directory().
+pub fn settings_config_directory() -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME")
+        ?? std.path.join(home, ".config")
+    std.path.join(base, "bloodtalk")
+}
+
+/// Python: settings_path().
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(settings_config_directory(), "app.json")
+}
+
+// ------------------------------------------------------------------ load
+
+/// Resolve the target path: explicit path or settings_path().
+priv fn settings_target(path: Option<str>) -> str needs { std.sys.Env } {
+    match path {
+        .Some(p) => p.clone(),
+        .None => settings_path(),
+    }
+}
+
+/// One string field: present and a JSON string, else .None.
+priv fn settings_str_field(doc: std.json.Cursor, name: str) -> Option<str> {
+    try { .Some(doc.field(name)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One float field: present and a JSON number, else .None.
+priv fn settings_num_field(doc: std.json.Cursor, name: str) -> Option<f64> {
+    try { .Some(doc.field(name)?.as_f64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parse the stored JSON. Garbage or a non-object falls back to defaults
+/// (Python load: except (OSError, ValueError) / not a dict -> cls()).
+/// Each field is only taken when it coerces; otherwise the default stays
+/// (Python: continue on TypeError/ValueError).
+priv fn settings_from_json(text: str) -> AppSettings fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    if doc.kind()? != std.json.Kind.Object {
+        return settings_default()
+    }
+    let st = settings_default()
+    let model = settings_str_field(doc, "model")
+    if model is .Some(m) && (m == "phonon-2.5-en" || m == "cohere-transcribe-2.0-nano") {
+        st.model = m
+    }
+    let tap = settings_num_field(doc, "tap_sec")
+    if tap is .Some(t) && std.f64.is_finite(t) {
+        st.tap_sec = std.num.clamp(t, 0.2, 1.5)
+    }
+    let pause = settings_num_field(doc, "pause_sec")
+    if pause is .Some(p) && std.f64.is_finite(p) {
+        st.pause_sec = std.num.clamp(p, 0.1, 5.0)
+    }
+    let fine = settings_num_field(doc, "fine_pause_sec")
+    if fine is .Some(f) && std.f64.is_finite(f) {
+        st.fine_pause_sec = std.num.clamp(f, 0.1, 5.0)
+    }
+    let insert = settings_str_field(doc, "insert")
+    if insert is .Some(i) && (i == "paste" || i == "type") {
+        st.insert = i
+    }
+    let hud_bool: Option<bool> = try { .Some(doc.field("hud")?.as_bool()?) } catch { std.json.Bad { .. } => .None }
+    if hud_bool is .Some(b) {
+        st.hud = b
+    } else {
+        // Python also accepts int 0/1 for hud.
+        let hud_int: Option<i64> = try { .Some(doc.field("hud")?.as_i64()?) } catch { std.json.Bad { .. } => .None }
+        if hud_int is .Some(n) && (n == 0 || n == 1) {
+            st.hud = n == 1
+        }
+    }
+    let device: Option<str> = try { .Some(doc.field("device")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if device is .Some(name) {
+        st.device = if name.len() > 0 { .Some(name.clone()) } else { .None }
+    }
+    if settings_str_field(doc, "hotkey") is .Some(h) {
+        st.hotkey = try { hotkey_normalise(h)? } catch { _ => HOTKEY_DEFAULT }
+    }
+    st
+}
+
+/// Load settings from path (or settings_path()). Any read/parse failure
+/// yields the defaults (Python AppSettings.load).
+pub fn settings_load(path: Option<str>) -> AppSettings needs { std.sys.Env, std.sys.Fs } {
+    let target = settings_target(path)
+    let text = try { std.sys.Fs.read_text(target)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let parsed: Option<AppSettings> = try { .Some(settings_from_json(text)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(st) => st,
+        .None => settings_default(),
+    }
+}
+
+// ------------------------------------------------------------------ save
+
+/// Escape one JSON string: " and \ escaped, control bytes < 0x20 as
+/// \u00XX, everything else (including UTF-8) passed through.
+priv fn settings_json_escape(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    for b in std.bytes.of_str(s) {
+        if b == 0x22 {
+            out.push(0x5C)
+            out.push(0x22)
+        } else if b == 0x5C {
+            out.push(0x5C)
+            out.push(0x5C)
+        } else if b < 0x20 {
+            out.push(0x5C)
+            out.push(0x75)
+            out.push(0x30)
+            out.push(0x30)
+            out.push(settings_hex_nibble(b >> 4))
+            out.push(settings_hex_nibble(b & 0x0F))
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn settings_hex_nibble(n: u8) -> u8 {
+    if n < 10 { 0x30 + n } else { 0x61 + n - 10 }
+}
+
+/// Serialize to the app.json layout: indent 2, as_dict field order,
+/// trailing newline (Python json.dumps(as_dict, indent=2) + "\n").
+priv fn settings_to_json(st: AppSettings) -> str {
+    let s = "{\n"
+    s.push("  \"model\": \"")
+    s.push(settings_json_escape(st.model))
+    s.push("\",\n")
+    s.push("  \"tap_sec\": ")
+    s.push(std.text.show(st.tap_sec))
+    s.push(",\n")
+    s.push("  \"pause_sec\": ")
+    s.push(std.text.show(st.pause_sec))
+    s.push(",\n")
+    s.push("  \"fine_pause_sec\": ")
+    s.push(std.text.show(st.fine_pause_sec))
+    s.push(",\n")
+    s.push("  \"insert\": \"")
+    s.push(settings_json_escape(st.insert))
+    s.push("\",\n")
+    s.push("  \"hud\": ")
+    s.push(if st.hud { "true" } else { "false" })
+    s.push(",\n")
+    s.push("  \"device\": ")
+    match st.device {
+        .Some(name) => {
+            s.push("\"")
+            s.push(settings_json_escape(name))
+            s.push("\",\n")
+        }
+        .None => s.push("null,\n"),
+    }
+    s.push("  \"hotkey\": \"")
+    s.push(settings_json_escape(st.hotkey))
+    s.push("\"\n}")
+    s.push("\n")
+    s
+}
+
+/// Save settings as JSON to path (or settings_path()), writing
+/// "<target>.tmp" then renaming it over the target. Returns the target
+/// path (Python AppSettings.save).
+pub fn settings_save(st: AppSettings, path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let target = settings_target(path)
+    let parent = try { std.path.parent(target)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    private_write(target, "${target}.tmp", std.bytes.of_str(settings_to_json(st)))?
+    target
+}
+
+// ----------------------------------------------------------------- tests
+// Pure logic + MemFs/Env test layers only; no real files are touched.
+
+test "defaults match the python dataclass" {
+    let st = settings_default()
+    assert st.model == "phonon-2.5-en"
+    assert st.tap_sec == 0.4
+    assert st.pause_sec == 1.0
+    assert st.fine_pause_sec == 0.3
+    assert st.insert == "paste"
+    assert st.hud
+    assert st.device is .None
+    assert st.hotkey == "f9"
+}
+
+test "round trip on disk" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/phonon-settings-${std.sys.Clock.wall().ns}"
+        defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
+        std.sys.Fs.make_dir_all("${dir}/bloodtalk")?
+        // a leftover from a crash must not block saving
+        std.sys.Fs.write("${dir}/bloodtalk/app.json.tmp", std.bytes.of_str("junk"))?
+        let st = AppSettings {
+            model: "cohere-transcribe-2.0-nano",
+            tap_sec: 0.7,
+            pause_sec: 2.5,
+            fine_pause_sec: 0.45,
+            insert: "type",
+            hud: false,
+            device: .Some("plughw:1,0"),
+            hotkey: "f9",
+        }
+        let path = settings_save(st, .Some("${dir}/bloodtalk/app.json"))?
+        assert path == "${dir}/bloodtalk/app.json"
+        let back = settings_load(.Some(path.clone()))
+        assert back.model == st.model
+        assert back.tap_sec == st.tap_sec
+        assert back.pause_sec == st.pause_sec
+        assert back.fine_pause_sec == st.fine_pause_sec
+        assert back.insert == st.insert
+        assert back.hud == st.hud
+        assert back.device == st.device
+        assert back.hotkey == st.hotkey
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        // no temp file left behind
+        assert !std.sys.Fs.exists("${dir}/bloodtalk/app.json.tmp")?
+    }
+}
+
+test "missing file loads defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let st = settings_load(.Some("/cfg/absent/app.json"))
+        assert st.model == "phonon-2.5-en"
+        assert st.tap_sec == 0.4
+    }
+}
+
+test "garbage and non-object json load defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/garbage.json", std.bytes.of_str("not json at all"))?
+        assert settings_load(.Some("/cfg/garbage.json")).model == "phonon-2.5-en"
+        std.sys.Fs.write("/cfg/array.json", std.bytes.of_str("[1, 2, 3]"))?
+        assert settings_load(.Some("/cfg/array.json")).tap_sec == 0.4
+        std.sys.Fs.write("/cfg/string.json", std.bytes.of_str("\"hello\""))?
+        assert settings_load(.Some("/cfg/string.json")).insert == "paste"
+    }
+}
+
+test "out of range floats are clamped" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let text = "{\"tap_sec\": 9.0, \"pause_sec\": 0.001, \"fine_pause_sec\": 100.0}"
+        std.sys.Fs.write("/cfg/clamp.json", std.bytes.of_str(text))?
+        let st = settings_load(.Some("/cfg/clamp.json"))
+        assert st.tap_sec == 1.5
+        assert st.pause_sec == 0.1
+        assert st.fine_pause_sec == 5.0
+    }
+}
+
+test "bad model and insert keep defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let text = "{\"model\": \"whisper-9000\", \"insert\": \"speak\"}"
+        std.sys.Fs.write("/cfg/bad.json", std.bytes.of_str(text))?
+        let st = settings_load(.Some("/cfg/bad.json"))
+        assert st.model == "phonon-2.5-en"
+        assert st.insert == "paste"
+    }
+}
+
+test "hud accepts bool and int zero or one" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/hud0.json", std.bytes.of_str("{\"hud\": 0}"))?
+        assert !settings_load(.Some("/cfg/hud0.json")).hud
+        std.sys.Fs.write("/cfg/hud1.json", std.bytes.of_str("{\"hud\": 1}"))?
+        assert settings_load(.Some("/cfg/hud1.json")).hud
+        std.sys.Fs.write("/cfg/hud2.json", std.bytes.of_str("{\"hud\": 2}"))?
+        assert settings_load(.Some("/cfg/hud2.json")).hud // default true kept
+        std.sys.Fs.write("/cfg/hudf.json", std.bytes.of_str("{\"hud\": false}"))?
+        assert !settings_load(.Some("/cfg/hudf.json")).hud
+    }
+}
+
+test "device empty or absent means none" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/dev.json", std.bytes.of_str("{\"device\": \"\"}"))?
+        assert settings_load(.Some("/cfg/dev.json")).device is .None
+        std.sys.Fs.write("/cfg/dev2.json", std.bytes.of_str("{\"device\": null}"))?
+        assert settings_load(.Some("/cfg/dev2.json")).device is .None
+        std.sys.Fs.write("/cfg/dev3.json", std.bytes.of_str("{\"device\": \"hw:2\"}"))?
+        assert settings_load(.Some("/cfg/dev3.json")).device == .Some("hw:2")
+    }
+}
+
+test "json layout matches python indent two" {
+    let st = settings_default()
+    let text = settings_to_json(st)
+    assert text == "{\n  \"model\": \"phonon-2.5-en\",\n  \"tap_sec\": 0.4,\n  \"pause_sec\": 1.0,\n  \"fine_pause_sec\": 0.3,\n  \"insert\": \"paste\",\n  \"hud\": true,\n  \"device\": null,\n  \"hotkey\": \"f9\"\n}\n"
+}
+
+test "strings are escaped in json" {
+    let st = AppSettings {
+        model: "phonon-2.5-en",
+        tap_sec: 0.4,
+        pause_sec: 1.0,
+        fine_pause_sec: 0.3,
+        insert: "paste",
+        hud: true,
+        device: .None,
+        hotkey: "a\"b\\c\nd",
+    }
+    let text = settings_to_json(st)
+    // quote -> \", backslash -> \\, newline -> \u000A (reference uses \n,
+    // same JSON meaning)
+    assert text.contains("\"a\\\"b\\\\c\\u000ad\"")
+}
+
+test "config path honours xdg env" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdg")
+        assert settings_path() == "/tmp/xdg/bloodtalk/app.json"
+    }
+}

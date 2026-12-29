@@ -1,4 +1,3 @@
-__pycache__/
-*.pyc
-.venv/
-/blood-src/phonon/transcribe
+/.blood/
+/dist/
+/transcribe

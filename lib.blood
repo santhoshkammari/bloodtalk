@@ -1,0 +1,9 @@
+namespace phonon
+
+pub fn version() -> str {
+    "3.0.0"
+}
+
+test "reports version" {
+    assert version() == "3.0.0"
+}

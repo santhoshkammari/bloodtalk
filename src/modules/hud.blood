@@ -1,0 +1,111 @@
+namespace phonon.modules
+
+// The status pill at the top centre of the screen (hud_basic.py): a coloured
+// dot and one or two words. It never takes focus and clicks pass through it.
+// Used from one thread only, the one that owns the X connection.
+
+const HUD_WIDTH: i32 = 170
+const HUD_HEIGHT: i32 = 40
+/// Below the top bar: on the edge it would keep a hidden bar open.
+const HUD_TOP: i32 = 60
+/// The Python pill is 235/255 opaque; the window manager blends it.
+const HUD_BACK: u32 = 0xeb1c1c1e
+const HUD_TEXT: u32 = 0xfff0f0f5
+
+@derive(Copy, Eq, Show)
+pub enum HudState { Hidden, Listening, Working, Done, Failed }
+
+pub fn HudState.text(s: HudState) -> str {
+    match s {
+        .Hidden => "",
+        .Listening => "Listening…",
+        .Working => "Transcribing…",
+        .Done => "Done",
+        .Failed => "Failed",
+    }
+}
+
+pub fn HudState.color(s: HudState) -> u32 {
+    match s {
+        .Hidden => 0,
+        .Listening => 0xffff453a,
+        .Working => 0xffffd60a,
+        .Done => 0xff30d158,
+        .Failed => 0xffff453a,
+    }
+}
+
+/// How long the state stays on screen, or None until the next one.
+pub fn HudState.lasts_ns(s: HudState) -> Option<u64> {
+    match s {
+        .Done => .Some(1200000000),
+        .Failed => .Some(1500000000),
+        _ => .None,
+    }
+}
+
+pub struct Hud {
+    canvas: phonon.ffi.Canvas,
+    font: std.ffi.MutPtr<u8>,
+    state: HudState,
+    hide_at: Option<u64>,
+}
+
+pub fn hud_open(d: std.ffi.MutPtr<u8>) -> Hud needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
+    let canvas = phonon.ffi.canvas_open(d, 0, 0, HUD_WIDTH.to_u32(), HUD_HEIGHT.to_u32(), true, 0x8000)
+    phonon.ffi.canvas_title(canvas, "Dictation")
+    Hud { canvas: canvas, font: phonon.ffi.font_open(d, "Sans:pixelsize=14"), state: .Hidden, hide_at: .None }
+}
+
+/// Show a state, on the screen the pointer is on now.
+pub fn hud_set(mut h: Hud, state: HudState, now: u64) needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
+    h.state = state
+    if state == .Hidden {
+        h.hide_at = .None
+        phonon.ffi.canvas_hide(h.canvas)
+        return
+    }
+    h.hide_at = match state.lasts_ns() { .Some(ns) => .Some(now + ns), .None => .None }
+    let m = phonon.ffi.monitor_at_pointer(h.canvas.d)
+    phonon.ffi.canvas_move(h.canvas, m.x.to_i32() + (m.width.to_i32() - HUD_WIDTH) / 2, m.y.to_i32() + HUD_TOP)
+    phonon.ffi.canvas_show(h.canvas)
+    hud_paint(h)
+}
+
+/// Draw the current state; also the answer to an expose event.
+pub fn hud_paint(h: Hud) needs { phonon.ffi.xdraw } {
+    phonon.ffi.canvas_fill(h.canvas, 0, 0, HUD_WIDTH, HUD_HEIGHT, 0)
+    phonon.ffi.canvas_round(h.canvas, 0, 0, HUD_WIDTH, HUD_HEIGHT, HUD_HEIGHT / 2, HUD_BACK, 0)
+    phonon.ffi.canvas_round(h.canvas, 16, HUD_HEIGHT / 2 - 6, 12, 12, 6, h.state.color(), HUD_BACK)
+    phonon.ffi.canvas_text(h.canvas, h.font, 36, 25, h.state.text(), HUD_TEXT)
+    phonon.ffi.canvas_present(h.canvas)
+}
+
+/// Hide the pill once its time is up. True while it is on screen.
+pub fn hud_tick(mut h: Hud, now: u64) -> bool needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
+    if h.hide_at is .Some(at) && now >= at { hud_set(mut h, .Hidden, now) }
+    h.state != .Hidden
+}
+
+test "only the end states hide by themselves" {
+    assert HudState.Listening.lasts_ns().is_none() && HudState.Working.lasts_ns().is_none()
+    assert (HudState.Done.lasts_ns() ?? 0) == 1200000000 && (HudState.Failed.lasts_ns() ?? 0) == 1500000000
+}
+
+// Under Xvfb with BLOODTALK_X11_LIVE=1.
+test "the pill draws on a real display" {
+    provide { std.sys.Host, phonon.ffi.xlib, phonon.ffi.xdraw } {
+        if (std.sys.Env.var("BLOODTALK_X11_LIVE") ?? "") != "1" { return }
+        let .Some(d) = phonon.ffi.x11_connect() else { assert false; return }
+        let h = hud_open(d)
+        for state in [HudState.Listening, HudState.Working, HudState.Done, HudState.Failed] {
+            hud_set(mut h, state, 0)
+            std.sys.Clock.sleep(std.time.millis(500))
+            assert hud_tick(mut h, 100)
+        }
+        assert !hud_tick(mut h, 1500000000)
+        phonon.ffi.x11_sync(d)
+        assert phonon.ffi.x11_error_count(d) == 0
+        phonon.ffi.x11_close(d)
+    }
+}

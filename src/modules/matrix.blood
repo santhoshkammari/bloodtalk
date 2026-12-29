@@ -1,0 +1,616 @@
+namespace phonon.modules
+
+/// A weight matrix, sixteen rows to a band. A band goes four columns at a
+/// time: 64 weights, four per row. The four columns of group i in a run of 32
+/// are i, i + 8, i + 16, i + 24, the order in which matrix_bytes packs input.
+///
+/// Five-value matrices (every weight is 0, +-lo or +-hi of its row) keep a
+/// 4-bit code per weight: kind 0 to 3 for lo, hi, -lo, -hi, or zero. A byte
+/// has one group in bits 0, 1, 4 and the next in bits 2, 3, 6; bits 4 and 6
+/// mean zero. `table` turns kinds into whole numbers, four per row.
+/// Other matrices keep each weight as a byte, laid out as matrix_band writes
+/// them, 64 rows at a time, and have no table.
+pub struct Matrix {
+    pub rows: u64,
+    pub cols: u64,
+    pub codes: Vec<u8>,
+    pub table: Vec<u8>,
+    pub scale: Vec<f32>,
+    /// Per row, 128 times the sum of its whole numbers.
+    pub offset: Vec<i32>,
+    /// Multiply in pairs, for processors without VNNI.
+    pub pairs: bool,
+}
+
+/// For a byte of five weights and the next five lo/hi bits: the five codes.
+/// `used` says how many of the bits belong to the byte.
+pub struct FiveTable {
+    pub codes: Vec<u64>,
+    pub used: Vec<u8>,
+}
+
+pub fn five_table() -> FiveTable {
+    let codes: Vec<u64> = Vec.with_capacity<u64>(256 * 32)
+    let used: Vec<u8> = Vec.with_capacity<u8>(256)
+    for b in 0u64..256u64 {
+        let count: u8 = 0
+        for bits in 0u64..32u64 {
+            let left = bits
+            let digits = b
+            let all: u64 = 0
+            count = 0
+            for i in 0u64..5u64 {
+                let t = digits % 3
+                digits = digits / 3
+                let code: u64 = 16
+                if t != 1 {
+                    code = (left & 1) + (if t == 0 { 2 } else { 0 })
+                    left = left >> 1
+                    count = count + 1
+                }
+                all = all | (code << (8 * i))
+            }
+            codes.push(all)
+        }
+        used.push(count)
+    }
+    FiveTable { codes: codes, used: used }
+}
+
+/// Whole numbers a, b up to 127 whose ratio is closest to lo : hi.
+fn matrix_ratio(lo: f32, hi: f32) -> (i32, i32) {
+    let best_a: i32 = 0
+    let best_b: i32 = 127
+    let best: f32 = 1.0e9
+    let r = lo / hi
+    for b in 64..128 {
+        let bf = b.to_f32()
+        let a = (r * bf + 0.5).floor()
+        let e = (a / bf - r).abs()
+        if a <= 127.0 && e < best { best = e; best_a = a.to_i32(); best_b = b.to_i32() }
+    }
+    (best_a, best_b)
+}
+
+/// A five_value record as a matrix.
+pub fn matrix_five(five: FiveTable, b: [u8], rows: u64, cols: u64) -> Matrix fails { ModelError } {
+    let rb = (cols + 4) / 5
+    if rows % 64 != 0 || cols % 32 != 0 || b.len() < rows * rb + 4 * rows {
+        fail ModelError.BadModel { why: "matrix has the wrong size" }
+    }
+    let ends = b.len() - 4 * rows
+    let bits = b[rows * rb..b.len()]
+    let codes = std.Vec.filled(rows * cols / 2, 0u8)
+    let table: Vec<u8> = Vec.with_capacity<u8>(rows * 4)
+    let scale: Vec<f32> = Vec.with_capacity<f32>(rows)
+    let line = std.Vec.filled(5 * rb, 0u8)
+    // The digits past the last column must read as zero weights.
+    let whole: u64 = 243
+    let rest: u64 = 0
+    for _ in 0..5 * rb - cols { whole = whole / 3; rest = rest + whole }
+    let bit: u64 = 0
+    for row in 0..rows {
+        let hi = half_at(b, ends + 2 * rows + 2 * row)
+        let (a, c) = matrix_ratio(half_at(b, ends + 2 * row), hi)
+        for v in [a, c, 0 - a, 0 - c] { table.push((v & 255).to_u8()) }
+        scale.push(hi / c.to_f32())
+        let packed = b[row * rb..(row + 1) * rb]
+        for i in 0..rb {
+            // The row scales follow the bits, so the byte after is always there.
+            let two = bits[bit / 8].to_u64() | (bits[bit / 8 + 1].to_u64() << 8)
+            let p = if i + 1 < rb { packed[i].to_u64() } else { packed[i].to_u64() % whole + rest }
+            let v = five.codes[p * 32 + ((two >> (bit % 8)) & 31)]
+            for k in 0..5 { line[5 * i + k] = ((v >> (8 * k)) & 31).to_u8() }
+            bit = bit + five.used[p].to_u64()
+        }
+        matrix_place(line, mut codes, row / 16 * 8 * cols + row % 16 * 4, cols)
+    }
+    if (bit + 7) / 8 + rows * rb != ends { fail ModelError.BadModel { why: "matrix has the wrong size" } }
+    matrix_ready(Matrix { rows: rows, cols: cols, codes: codes, table: table, scale: scale, offset: [], pairs: matrix_likes_pairs() })
+}
+
+/// One row of codes into its places in the band.
+fn matrix_place(line: [u8], mut codes: [u8], to: u64, cols: u64) {
+    for run in 0..cols / 32 {
+        let from = line[run * 32..run * 32 + 32]
+        for pair in 0..4 {
+            let at = to + (run * 4 + pair) * 64
+            for s in 0..4 { codes[at + s] = from[8 * s + 2 * pair] | (from[8 * s + 2 * pair + 1] << 2) }
+        }
+    }
+}
+
+/// Small whole numbers with a scale per row as a matrix. Rows that are missing
+/// from the last 64 and columns missing from the last 32 count as zero.
+pub fn matrix_plain(w: Int6, rows: u64, cols: u64) -> Matrix {
+    let tall = (rows + 63) / 64 * 64
+    let wide = (cols + 31) / 32 * 32
+    let codes = std.Vec.filled(tall * wide, 0u8)
+    let scale = std.Vec.filled(tall, 0.0f32)
+    for r in 0..rows {
+        scale[r] = w.scale[r].to_f32()
+        for j in 0..cols {
+            codes[r / 64 * 64 * wide + (j / 32 * 8 + j % 8) * 256 + r % 64 * 4 + j % 32 / 8] = (w.q[r * cols + j].to_i32() & 255).to_u8()
+        }
+    }
+    matrix_ready(Matrix { rows: tall, cols: wide, codes: codes, table: [], scale: scale, offset: [], pairs: matrix_likes_pairs() })
+}
+
+/// Fills in the offsets, by multiplying with a frame of 128s.
+fn matrix_ready(move m: Matrix) -> Matrix {
+    let ones = std.Vec.filled(m.cols + 12, 128u8)
+    let plain = std.Vec.filled(64 * m.cols, 0u8)
+    let sums = std.Vec.filled(64, 0i32)
+    let offset: Vec<i32> = Vec.with_capacity<i32>(m.rows)
+    for block in 0..m.rows / 64 {
+        if m.table.len() == 0 {
+            matrix_one(ones, m.codes.view_of()[block * 64 * m.cols..(block + 1) * 64 * m.cols], mut sums)
+        } else {
+            for band in 0..4 { matrix_band(m, block * 4 + band, mut plain, band * 64) }
+            matrix_one(ones, plain, mut sums)
+        }
+        for s in sums { offset.push(s) }
+    }
+    m.offset = offset
+    m
+}
+
+fn half_at(b: [u8], at: u64) -> f32 {
+    std.f16.from_bits(b[at].to_u16() | (b[at + 1].to_u16() << 8)).to_f32()
+}
+
+/// Input of a multiply: per frame `cols` bytes around 128, then room that the
+/// kernel may read and the size of one step. The frames are filled up to sixes.
+pub struct Packed {
+    pub frames: u64,
+    pub cols: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub const PACK_GAP: u64 = 64
+
+pub fn packed_new(frames: u64, cols: u64) -> Packed {
+    Packed { frames: frames, cols: cols, bytes: std.Vec.filled((frames + 5) / 6 * 6 * (cols + PACK_GAP), 0u8) }
+}
+
+/// Frames per task when `p` is filled in parallel.
+pub fn packed_some(p: Packed) -> u64 { (p.frames + 15) / 16 }
+
+/// Stores `row` as frame k of a part of a Packed.
+pub fn packed_put(mut part: [u8], k: u64, row: [f32]) {
+    let at = k * (row.len() + PACK_GAP)
+    let step = matrix_bytes(row, mut part, at).to_bits()
+    for b in 0u32..4u32 { part[at + row.len() + 16 + b.to_u64()] = ((step >> (8 * b)) & 255).to_u8() }
+}
+
+fn packed_step(p: Packed, t: u64) -> f32 {
+    let at = t * (p.cols + PACK_GAP) + p.cols + 16
+    f32.from_bits(p.bytes[at].to_u32() | (p.bytes[at + 1].to_u32() << 8) | (p.bytes[at + 2].to_u32() << 16) | (p.bytes[at + 3].to_u32() << 24))
+}
+
+/// The frames of `p` times the rows of `m` from 64 * `block` on. The result
+/// goes 64 rows at a time: all frames for the first 64, then for the next.
+pub fn matrix_rows(m: Matrix, p: Packed, block: u64, mut y: [f32]) {
+    let some = p.frames * 64
+    let bytes = 64 * m.cols
+    let plain = std.Vec.filled(if m.table.len() == 0 { 0 } else { bytes }, 0u8)
+    for b in 0..y.len() / some {
+        let at = block + b
+        if m.table.len() == 0 {
+            matrix_block(m, p, at, m.codes.view_of()[at * bytes..(at + 1) * bytes], mut y[b * some..(b + 1) * some])
+        } else {
+            for band in 0..4 { matrix_band(m, 4 * at + band, mut plain, band * 64) }
+            matrix_block(m, p, at, plain, mut y[b * some..(b + 1) * some])
+        }
+    }
+}
+
+/// All frames against the 64 rows of one block, whose weights are `w`.
+fn matrix_block(m: Matrix, p: Packed, block: u64, w: [u8], mut y: [f32]) {
+    let apart = p.cols + PACK_GAP
+    let sums = std.Vec.filled(6 * 64, 0i32)
+    let t: u64 = 0
+    while t < p.frames {
+        if m.pairs { matrix_six_pairs(p.bytes, t * apart, apart, w, m.cols, mut sums) }
+        else { matrix_six(p.bytes, t * apart, apart, w, m.cols, mut sums) }
+        for f in 0..std.num.min(6, p.frames - t) {
+            matrix_floats(m, block, sums.view_of()[f * 64..(f + 1) * 64], packed_step(p, t + f), mut y[(t + f) * 64..(t + f + 1) * 64])
+        }
+        t = t + 6
+    }
+}
+
+/// The sums of one frame and one block as real numbers.
+@inline
+fn matrix_floats(m: Matrix, block: u64, sums: [i32], step: f32, mut y: [f32]) {
+    let k = std.simd.f32x8.splat(step)
+    for g in 0..8 {
+        let at = block * 64 + 8 * g
+        let s = std.simd.i32x8.wrapping_sub(std.simd.i32x8.load_slice(sums, 8 * g), std.simd.i32x8.load_slice(m.offset, at))
+        std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(s) * std.simd.f32x8.load_slice(m.scale, at) * k, mut y, 8 * g)
+    }
+}
+
+/// One frame times a plain matrix, on four threads.
+pub fn matrix_vec(m: Matrix, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
+    let bytes = std.Vec.filled(m.cols + 12, 0u8)
+    let step = matrix_bytes(x, mut bytes, 0)
+    let some = (m.rows / 64 + 3) / 4
+    std.tasks.par_for_chunks_mut(mut y, some * 64, |i: u64, mut part: [f32]| -> () {
+        let sums = std.Vec.filled(64, 0i32)
+        for k in 0..part.len() / 64 {
+            let b = i * some + k
+            let w = m.codes.view_of()[b * 64 * m.cols..(b + 1) * 64 * m.cols]
+            if m.pairs { matrix_one_pairs(bytes, w, mut sums) } else { matrix_one(bytes, w, mut sums) }
+            matrix_floats(m, b, sums, step, mut part[k * 64..(k + 1) * 64])
+        }
+    })
+}
+
+/// matrix_rows for the whole matrix, on all threads.
+pub fn matrix_all(m: Matrix, p: Packed, mut y: [f32]) needs { std.tasks.Tasks } {
+    let some = (m.rows / 64 + 15) / 16
+    std.tasks.par_for_chunks_mut(mut y, some * p.frames * 64, |i: u64, mut part: [f32]| -> () { matrix_rows(m, p, i * some, mut part) })
+}
+
+/// Frame t of a result laid out as matrix_rows does.
+pub fn matrix_frame(y: [f32], n: u64, t: u64, mut out: [f32]) {
+    for b in 0..out.len() / 64 {
+        let at = (b * n + t) * 64
+        vector_copy(mut out[b * 64..b * 64 + 64], y[at..at + 64])
+    }
+}
+
+/// x (frames of m.cols numbers) times the matrix, into y (frames of m.rows), on this thread.
+pub fn matrix_mul(m: Matrix, x: [f32], mut y: [f32]) {
+    let n = x.len() / m.cols
+    let p = packed_new(n, m.cols)
+    for t in 0..n { packed_put(mut p.bytes, t, x[t * m.cols..(t + 1) * m.cols]) }
+    let z = std.Vec.filled(n * m.rows, 0.0f32)
+    matrix_rows(m, p, 0, mut z)
+    for t in 0..n { matrix_frame(z, n, t, mut y[t * m.rows..(t + 1) * m.rows]) }
+}
+
+/// One frame as bytes around 128; returns the size of one step.
+fn matrix_bytes(x: [f32], mut out: [u8], to: u64) -> f32 {
+    let most = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < x.len() {
+        most = std.simd.f32x8.max(most, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i)))
+        i = i + 8
+    }
+    let top = std.simd.f32x8.reduce_max(most)
+    let k = std.simd.f32x8.splat(if top > 0.0 { 127.0 / top } else { 0.0 })
+    let half = std.simd.f32x8.splat(128.5)
+    i = 0
+    while i < x.len() {
+        let a = std.simd.f32x8.to_i32(std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), k, half))
+        let b = std.simd.f32x8.to_i32(std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 8), k, half))
+        let c = std.simd.f32x8.to_i32(std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 16), k, half))
+        let d = std.simd.f32x8.to_i32(std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i + 24), k, half))
+        std.simd.i32x8.store(a | (b << 8) | (c << 16) | (d << 24), mut out, to + i)
+        i = i + 32
+    }
+    top / 127.0
+}
+
+/// Writes the weights of one five-value band as signed bytes: 64 of every 256 from `to` on.
+fn matrix_band(m: Matrix, band: u64, mut out: [u8], to: u64) {
+    let table = std.simd.u8x64.load_slice(m.table, band * 64)
+    let four = [0u8; 64]
+    for i in 0..64 { four[i] = (i % 16 / 4 * 4).to_u8() }
+    let place = std.simd.u8x64.from_array(four)
+    let keep = std.simd.u8x64.splat(0x13)
+    let codes = m.codes.view_of()[band * 8 * m.cols..(band + 1) * 8 * m.cols]
+    let at: u64 = 0
+    while at < codes.len() {
+        let c = std.simd.u8x64.load_slice(codes, at)
+        std.simd.u8x64.store_slice(std.simd.u8x64.swizzle(table, (c & keep) | place), mut out, to + at * 8)
+        std.simd.u8x64.store_slice(std.simd.u8x64.swizzle(table, ((c >> 2) & keep) | place), mut out, to + at * 8 + 256)
+        at = at + 64
+    }
+}
+
+/// Four input bytes, sixteen times over.
+@inline
+fn matrix_spread(x: [u8], at: u64) -> simd<u8, 64> {
+    let b = [0u8; 64]
+    std.simd.i32x16.store(std.simd.i32x16.splat(std.simd.i32x4.lane(std.simd.i32x4.load(x, at), 0)), mut b, 0)
+    std.simd.u8x64.from_array(b)
+}
+
+/// Six frames, `apart` bytes from one to the next, against 64 rows.
+fn matrix_six(x: [u8], at: u64, apart: u64, w: [u8], cols: u64, mut sums: [i32]) {
+    let z = std.simd.i32x16.splat(0)
+    let (s00, s01, s02, s03) = (z, z, z, z)
+    let (s10, s11, s12, s13) = (z, z, z, z)
+    let (s20, s21, s22, s23) = (z, z, z, z)
+    let (s30, s31, s32, s33) = (z, z, z, z)
+    let (s40, s41, s42, s43) = (z, z, z, z)
+    let (s50, s51, s52, s53) = (z, z, z, z)
+    let x0 = x[at..at + cols + 12]
+    let x1 = x[at + apart..at + apart + cols + 12]
+    let x2 = x[at + 2 * apart..at + 2 * apart + cols + 12]
+    let x3 = x[at + 3 * apart..at + 3 * apart + cols + 12]
+    let x4 = x[at + 4 * apart..at + 4 * apart + cols + 12]
+    let x5 = x[at + 5 * apart..at + 5 * apart + cols + 12]
+    let k: u64 = 0
+    while k < cols {
+        let w0 = std.simd.i8x64.load(w, 64 * k)
+        let w1 = std.simd.i8x64.load(w, 64 * k + 64)
+        let w2 = std.simd.i8x64.load(w, 64 * k + 128)
+        let w3 = std.simd.i8x64.load(w, 64 * k + 192)
+        let p0 = matrix_spread(x0, k)
+        s00 = std.simd.u8x64.usdot(s00, p0, w0)
+        s01 = std.simd.u8x64.usdot(s01, p0, w1)
+        s02 = std.simd.u8x64.usdot(s02, p0, w2)
+        s03 = std.simd.u8x64.usdot(s03, p0, w3)
+        let p1 = matrix_spread(x1, k)
+        s10 = std.simd.u8x64.usdot(s10, p1, w0)
+        s11 = std.simd.u8x64.usdot(s11, p1, w1)
+        s12 = std.simd.u8x64.usdot(s12, p1, w2)
+        s13 = std.simd.u8x64.usdot(s13, p1, w3)
+        let p2 = matrix_spread(x2, k)
+        s20 = std.simd.u8x64.usdot(s20, p2, w0)
+        s21 = std.simd.u8x64.usdot(s21, p2, w1)
+        s22 = std.simd.u8x64.usdot(s22, p2, w2)
+        s23 = std.simd.u8x64.usdot(s23, p2, w3)
+        let p3 = matrix_spread(x3, k)
+        s30 = std.simd.u8x64.usdot(s30, p3, w0)
+        s31 = std.simd.u8x64.usdot(s31, p3, w1)
+        s32 = std.simd.u8x64.usdot(s32, p3, w2)
+        s33 = std.simd.u8x64.usdot(s33, p3, w3)
+        let p4 = matrix_spread(x4, k)
+        s40 = std.simd.u8x64.usdot(s40, p4, w0)
+        s41 = std.simd.u8x64.usdot(s41, p4, w1)
+        s42 = std.simd.u8x64.usdot(s42, p4, w2)
+        s43 = std.simd.u8x64.usdot(s43, p4, w3)
+        let p5 = matrix_spread(x5, k)
+        s50 = std.simd.u8x64.usdot(s50, p5, w0)
+        s51 = std.simd.u8x64.usdot(s51, p5, w1)
+        s52 = std.simd.u8x64.usdot(s52, p5, w2)
+        s53 = std.simd.u8x64.usdot(s53, p5, w3)
+        k = k + 4
+    }
+    std.simd.i32x16.store_slice(s00, mut sums, 0)
+    std.simd.i32x16.store_slice(s01, mut sums, 16)
+    std.simd.i32x16.store_slice(s02, mut sums, 32)
+    std.simd.i32x16.store_slice(s03, mut sums, 48)
+    std.simd.i32x16.store_slice(s10, mut sums, 64)
+    std.simd.i32x16.store_slice(s11, mut sums, 80)
+    std.simd.i32x16.store_slice(s12, mut sums, 96)
+    std.simd.i32x16.store_slice(s13, mut sums, 112)
+    std.simd.i32x16.store_slice(s20, mut sums, 128)
+    std.simd.i32x16.store_slice(s21, mut sums, 144)
+    std.simd.i32x16.store_slice(s22, mut sums, 160)
+    std.simd.i32x16.store_slice(s23, mut sums, 176)
+    std.simd.i32x16.store_slice(s30, mut sums, 192)
+    std.simd.i32x16.store_slice(s31, mut sums, 208)
+    std.simd.i32x16.store_slice(s32, mut sums, 224)
+    std.simd.i32x16.store_slice(s33, mut sums, 240)
+    std.simd.i32x16.store_slice(s40, mut sums, 256)
+    std.simd.i32x16.store_slice(s41, mut sums, 272)
+    std.simd.i32x16.store_slice(s42, mut sums, 288)
+    std.simd.i32x16.store_slice(s43, mut sums, 304)
+    std.simd.i32x16.store_slice(s50, mut sums, 320)
+    std.simd.i32x16.store_slice(s51, mut sums, 336)
+    std.simd.i32x16.store_slice(s52, mut sums, 352)
+    std.simd.i32x16.store_slice(s53, mut sums, 368)
+}
+
+/// One frame against 64 rows.
+fn matrix_one(x: [u8], w: [u8], mut sums: [i32]) {
+    let cols = w.len() / 64
+    let z = std.simd.i32x16.splat(0)
+    let (s00, s01, s02, s03) = (z, z, z, z)
+    let k: u64 = 0
+    while k < cols {
+        let w0 = std.simd.i8x64.load(w, 64 * k)
+        let w1 = std.simd.i8x64.load(w, 64 * k + 64)
+        let w2 = std.simd.i8x64.load(w, 64 * k + 128)
+        let w3 = std.simd.i8x64.load(w, 64 * k + 192)
+        let p0 = matrix_spread(x, k)
+        s00 = std.simd.u8x64.usdot(s00, p0, w0)
+        s01 = std.simd.u8x64.usdot(s01, p0, w1)
+        s02 = std.simd.u8x64.usdot(s02, p0, w2)
+        s03 = std.simd.u8x64.usdot(s03, p0, w3)
+        k = k + 4
+    }
+    std.simd.i32x16.store_slice(s00, mut sums, 0)
+    std.simd.i32x16.store_slice(s01, mut sums, 16)
+    std.simd.i32x16.store_slice(s02, mut sums, 32)
+    std.simd.i32x16.store_slice(s03, mut sums, 48)
+}
+
+/// matrix_six for processors without a four-byte multiply (VNNI): the bytes go
+/// in as two halves of 16 bits, which add up without loss. Same sums.
+fn matrix_six_pairs(x: [u8], at: u64, apart: u64, w: [u8], cols: u64, mut sums: [i32]) {
+    let halves = std.Vec.filled(cols * 12 + 12, 0u8)
+    let k: u64 = 0
+    while k < cols {
+        for f in 0..6 { pair_split(x, at + f * apart + k, mut halves, 12 * k + 8 * f) }
+        k = k + 4
+    }
+    for g in 0..8 {
+        let z = std.simd.i32x8.splat(0)
+        let (s0, s1, s2, s3, s4, s5) = (z, z, z, z, z, z)
+        k = 0
+        while k < cols {
+            let both = std.simd.i16x16.load(w, 64 * k + 32 * g)
+            let even = (both << 8) >> 8
+            let odd = both >> 8
+            let h = halves[12 * k..12 * k + 60]
+            s0 = std.simd.i32x8.wrapping_add(s0, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 0), even), std.simd.i16x16.madd(pair_spread(h, 4), odd)))
+            s1 = std.simd.i32x8.wrapping_add(s1, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 8), even), std.simd.i16x16.madd(pair_spread(h, 12), odd)))
+            s2 = std.simd.i32x8.wrapping_add(s2, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 16), even), std.simd.i16x16.madd(pair_spread(h, 20), odd)))
+            s3 = std.simd.i32x8.wrapping_add(s3, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 24), even), std.simd.i16x16.madd(pair_spread(h, 28), odd)))
+            s4 = std.simd.i32x8.wrapping_add(s4, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 32), even), std.simd.i16x16.madd(pair_spread(h, 36), odd)))
+            s5 = std.simd.i32x8.wrapping_add(s5, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(pair_spread(h, 40), even), std.simd.i16x16.madd(pair_spread(h, 44), odd)))
+            k = k + 4
+        }
+        std.simd.i32x8.store_slice(s0, mut sums, 0 + 8 * g)
+        std.simd.i32x8.store_slice(s1, mut sums, 64 + 8 * g)
+        std.simd.i32x8.store_slice(s2, mut sums, 128 + 8 * g)
+        std.simd.i32x8.store_slice(s3, mut sums, 192 + 8 * g)
+        std.simd.i32x8.store_slice(s4, mut sums, 256 + 8 * g)
+        std.simd.i32x8.store_slice(s5, mut sums, 320 + 8 * g)
+    }
+}
+
+/// matrix_one in the same way.
+fn matrix_one_pairs(x: [u8], w: [u8], mut sums: [i32]) {
+    let cols = w.len() / 64
+    let halves = std.Vec.filled(2 * cols + 60, 0u8)
+    let k: u64 = 0
+    while k < cols { pair_split(x, k, mut halves, 2 * k); k = k + 4 }
+    for g in 0..8 {
+        let s = std.simd.i32x8.splat(0)
+        k = 0
+        while k < cols {
+            let both = std.simd.i16x16.load(w, 64 * k + 32 * g)
+            let even = std.simd.i16x16.madd(pair_spread(halves, 2 * k), (both << 8) >> 8)
+            let odd = std.simd.i16x16.madd(pair_spread(halves, 2 * k + 4), both >> 8)
+            s = std.simd.i32x8.wrapping_add(s, std.simd.i32x8.wrapping_add(even, odd))
+            k = k + 4
+        }
+        std.simd.i32x8.store_slice(s, mut sums, 8 * g)
+    }
+}
+
+/// Four bytes as two pairs of 16-bit numbers: the first and third, then the others.
+@inline
+fn pair_split(x: [u8], from: u64, mut out: [u8], to: u64) {
+    out[to] = x[from]
+    out[to + 2] = x[from + 2]
+    out[to + 4] = x[from + 1]
+    out[to + 6] = x[from + 3]
+}
+
+/// One pair of 16-bit numbers, eight times over.
+@inline
+fn pair_spread(x: [u8], at: u64) -> simd<i16, 16> {
+    let b = [0u8; 32]
+    std.simd.i32x8.store(std.simd.i32x8.splat(std.simd.i32x4.lane(std.simd.i32x4.load(x, at), 0)), mut b, 0)
+    std.simd.i16x16.load(b, 0)
+}
+
+/// Whether the pairs are the faster way in this build on this processor. Both
+/// ways give the same sums, so a wrong guess costs only time.
+pub fn matrix_likes_pairs() -> bool {
+    let x = std.Vec.filled(6 * 320, 129u8)
+    let w = std.Vec.filled(64 * 256, 3u8)
+    let sums = std.Vec.filled(6 * 64, 0i32)
+    let (four, two) = (std.u64.MAX, std.u64.MAX)
+    for _ in 0..5 {
+        let t = std.perf.now_ns()
+        matrix_six(x, 0, 320, w, 256, mut sums)
+        four = std.num.min(four, std.perf.now_ns() - t)
+        t = std.perf.now_ns()
+        matrix_six_pairs(x, 0, 320, w, 256, mut sums)
+        two = std.num.min(two, std.perf.now_ns() - t)
+    }
+    two < four
+}
+
+/// Largest distance between matrix_mul and plain sums over weights `w`, as a
+/// share of the largest result. 7 frames, so one group of six and one more.
+fn matrix_miss(m: Matrix, w: [f32], rows: u64, cols: u64) -> f64 {
+    let x: Vec<f32> = []
+    for i in 0..7 * cols { x.push(((i * 37 + 11) % 101).to_f32() / 50.0 - 1.0) }
+    let y = std.Vec.filled(7 * m.rows, 0.0f32)
+    matrix_mul(m, x, mut y)
+    let miss: f64 = 0.0
+    let most: f64 = 0.0
+    for t in 0..7 {
+        for r in 0..rows {
+            let sum: f64 = 0.0
+            for c in 0..cols { sum = sum + x[t * cols + c].to_f64() * w[r * cols + c].to_f64() }
+            miss = std.f64.max(miss, (y[t * m.rows + r].to_f64() - sum).abs())
+            most = std.f64.max(most, sum.abs())
+        }
+    }
+    miss / most
+}
+
+test "a plain matrix multiplies like plain sums" {
+    let q: Vec<i8> = []
+    let scale: Vec<f16> = []
+    let w: Vec<f32> = []
+    for r in 0u64..70u64 {
+        scale.push(std.f16.from_bits(0x3800))
+        for c in 0u64..64u64 {
+            let v = ((r * 13 + c * 7 + r * c) % 64).to_i32() - 32
+            q.push(v.to_i8())
+            w.push(v.to_f32() * 0.5)
+        }
+    }
+    let m = matrix_plain(Int6 { q: q, scale: scale }, 70, 64)
+    assert m.rows == 128 && matrix_miss(m, w, 70, 64) < 0.02
+    provide { std.tasks.PoolTasks } {
+        let x = std.Vec.filled(64, 1.0f32)
+        let y = std.Vec.filled(128, 0.0f32)
+        matrix_vec(m, x, mut y)
+        for r in 0u64..70u64 {
+            let sum: f32 = 0.0
+            for c in 0u64..64u64 { sum = sum + w[r * 64 + c] }
+            assert (y[r] - sum).abs() < 0.01
+        }
+        assert y[70] == 0.0
+    }
+}
+
+test "a five-value matrix multiplies like plain sums" {
+    // 32 columns take 7 bytes with room for 35, so 3 digits of filling per row.
+    let digits: Vec<u8> = []
+    let bits: Vec<u8> = [0]
+    let count: u64 = 0
+    let w: Vec<f32> = []
+    for r in 0u64..64u64 {
+        for b in 0u64..7u64 {
+            let byte: u64 = 0
+            let place: u64 = 1
+            for d in 0u64..5u64 {
+                let c = 5 * b + d
+                if c < 32 {
+                    let digit = (r * 5 + c * c + r * c) % 3
+                    byte = byte + digit * place
+                    let size: f32 = 0.0
+                    if digit != 1 {
+                        let high = (r + c) % 4 == 0
+                        if count > 0 && count % 8 == 0 { bits.push(0) }
+                        if high { bits[count / 8] = bits[count / 8] | (1u8 << (count % 8).to_u8()) }
+                        count = count + 1
+                        size = if high { 1.0 } else { 0.25 }
+                    }
+                    w.push(if digit == 0 { 0.0 - size } else { size })
+                }
+                place = place * 3
+            }
+            digits.push(byte.to_u8())
+        }
+    }
+    let record: Vec<u8> = []
+    for b in digits { record.push(b) }
+    for b in bits { record.push(b) }
+    for _ in 0..64 { record.push(0x00); record.push(0x34) }
+    for _ in 0..64 { record.push(0x00); record.push(0x3C) }
+    let m = matrix_five(five_table(), record, 64, 32)?
+    assert matrix_miss(m, w, 64, 32) < 0.02
+    record.push(0)
+    assert (try matrix_five(five_table(), record, 64, 32)).is_err()
+}
+
+test "both ways to multiply give the same sums" {
+    let x: Vec<u8> = []
+    for i in 0u64..6 * 320 { x.push(((i * 73 + i / 7) % 256).to_u8()) }
+    let w: Vec<u8> = []
+    for i in 0u64..64 * 256 { w.push(((i * 151 + i / 11) % 256).to_u8()) }
+    let four = std.Vec.filled(6 * 64, 0i32)
+    let two = std.Vec.filled(6 * 64, 0i32)
+    matrix_six(x, 0, 320, w, 256, mut four)
+    matrix_six_pairs(x, 0, 320, w, 256, mut two)
+    assert four == two
+    matrix_one(x, w, mut four)
+    matrix_one_pairs(x, w, mut two)
+    assert four == two
+}
