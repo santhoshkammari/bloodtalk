@@ -42,7 +42,7 @@ has_flags() {
 
 # Two builds: one for processors with AVX-512 VNNI, one for the rest.
 processor() {
-    if has_flags avx512f avx512bw avx512dq avx512vl avx512_vnni avx512_vbmi avx512_vbmi2 avx512_bitalg avx512_vpopcntdq avx512ifma gfni vaes vpclmulqdq; then
+    if has_flags avx512f avx512bw avx512dq avx512vl avx512_vnni avx512vbmi avx512_vbmi2 avx512_bitalg avx512_vpopcntdq avx512ifma gfni vaes vpclmulqdq; then
         echo avx512
     elif has_flags avx2 fma bmi1 bmi2 f16c movbe; then
         echo avx2
