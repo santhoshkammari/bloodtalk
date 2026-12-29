@@ -11,7 +11,7 @@
 <p align="center"><b>0.14 s</b> typical wait · <b>31×</b> real time · ready <b>0.5 s</b> after start · <b>1 MB</b> program + 177 MB model · no GPU, no cloud, no Python</p>
 
 ```bash
-git clone -b blood-rewrite https://github.com/santhoshkammari/phonon-dictation.git && cd phonon-dictation && ./install-blood.sh
+git clone https://github.com/santhoshkammari/phonon-dictation.git && cd phonon-dictation && ./install-blood.sh
 ```
 
 <p align="center">
@@ -41,7 +41,7 @@ well-tuned C for the heavy maths.
 
 ## Use it
 
-Hold **Ctrl+Space**, speak, let go. A quick tap starts hands-free; the next tap ends it. **Ctrl+Alt+V** puts the
+Hold **F9**, speak, let go (change the key in Settings). A quick tap starts hands-free; the next tap ends it. **Ctrl+Alt+V** puts the
 latest text in again. Closing the window leaves dictation running.
 
 ```bash
@@ -64,6 +64,6 @@ Sound goes from `arecord` into a segmenter. A 0.3 s pause starts decoding in the
 the text final, so only the last moment is left when you let go. The neural network, the X11 window and the
 status pill are all in [`blood-src/phonon`](blood-src/phonon); run `blood test` there (80 tests).
 
-The older Python app is still in this branch and on [`main`](https://github.com/santhoshkammari/phonon-dictation/tree/main).
+The older Python app is still here (`app.py`, `install.sh`); its last release is [v2.1.1](https://github.com/santhoshkammari/phonon-dictation/releases/tag/v2.1.1).
 
 MIT licence. The [speech model](https://huggingface.co/FermionResearch/Phonon-2.5-English) is by Fermion Research, CC BY 4.0.

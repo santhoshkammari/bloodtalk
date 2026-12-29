@@ -4,7 +4,7 @@ namespace phonon.modules
 // window and the engine (port of hotkey.py). Canonical form is lower case,
 // modifiers first and in a fixed order: "ctrl+space", "f9", "alt+shift+d".
 
-pub const HOTKEY_DEFAULT: str = "ctrl+space"
+pub const HOTKEY_DEFAULT: str = "f9"
 
 @derive(Eq, Show)
 pub enum HotkeyError {
