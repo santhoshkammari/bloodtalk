@@ -1,0 +1,390 @@
+namespace phonon.modules
+
+// The Parakeet encoder: spectrogram in, one vector of 1024 numbers per 80 ms
+// out. Three halving convolutions, then 24 layers of feed-forward, attention
+// with relative positions, convolution, feed-forward.
+
+const HIDDEN: u64 = 1024
+const INNER: u64 = 4096
+const LAYERS: u64 = 24
+const HEADS: u64 = 8
+const HEAD: u64 = 128
+const KERNEL: u64 = 9
+const CHANNELS: u64 = 256
+
+pub struct Norm {
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+pub struct Layer {
+    pub ff1_norm: Norm,
+    pub ff1_up: Matrix,
+    pub ff1_down: Matrix,
+    pub att_norm: Norm,
+    pub query: Matrix,
+    pub key: Matrix,
+    pub value: Matrix,
+    pub place: Matrix,
+    pub att_out: Matrix,
+    pub bias_u: Vec<f32>,
+    pub bias_v: Vec<f32>,
+    pub conv_norm: Norm,
+    pub conv_in: Matrix,
+    /// Weights of tap k for every channel, taps one after the other.
+    pub conv_deep: Vec<f32>,
+    /// Batch norm folded into one scale and shift per channel.
+    pub conv_scale: Norm,
+    pub conv_out: Matrix,
+    pub ff2_norm: Norm,
+    pub ff2_up: Matrix,
+    pub ff2_down: Matrix,
+    pub out_norm: Norm,
+}
+
+pub struct Encoder {
+    pub first: Norm,
+    pub deep1: Norm,
+    pub point1: Matrix,
+    pub point1_b: Vec<f32>,
+    pub deep2: Norm,
+    pub point2: Matrix,
+    pub point2_b: Vec<f32>,
+    pub linear: Matrix,
+    pub linear_b: Vec<f32>,
+    pub layers: Vec<Layer>,
+}
+
+fn encoder_norm(m: ModelFile, name: str) -> Norm needs { std.sys.Fs } fails { ModelError } {
+    Norm { w: model_f32(m, "$name.weight")?, b: model_f32(m, "$name.bias")? }
+}
+
+/// 3 x 3 convolution weights [channel][tap] turned to [tap][channel].
+fn encoder_taps(w: Vec<f32>, taps: u64) -> Vec<f32> {
+    let n = w.len() / taps
+    let out = Vec.with_capacity<f32>(w.len())
+    for k in 0..taps { for c in 0..n { out.push(w[c * taps + k]) } }
+    out
+}
+
+fn encoder_conv(m: ModelFile, name: str) -> Norm needs { std.sys.Fs } fails { ModelError } {
+    Norm { w: encoder_taps(model_f32(m, "$name.weight")?, 9), b: model_f32(m, "$name.bias")? }
+}
+
+pub fn encoder_open(m: ModelFile) -> Encoder needs { std.sys.Fs, std.tasks.Tasks } fails { ModelError } {
+    let five = five_table()
+    let numbers: Vec<u64> = []
+    for l in 0..LAYERS { numbers.push(l) }
+    let made = std.tasks.par_map_dynamic(numbers, 1, |l: u64| -> Result<Layer, str> {
+        try { Result.Ok(encoder_layer(m, five, l)?) } catch {
+            ModelError.BadModel { why } => Result.Err(why),
+        }
+    })
+    let layers: Vec<Layer> = []
+    for r in move made {
+        match move r {
+            .Ok(l) => layers.push(l),
+            .Err(why) => fail ModelError.BadModel { why: why },
+        }
+    }
+    // The flat input of `linear` runs channel by channel; ours runs band by band.
+    let flat = model_int6(m, "encoder.subsampling.linear.weight")?
+    let turned = std.Vec.filled(flat.q.len(), 0i8)
+    let bands = INNER / CHANNELS
+    for r in 0..HIDDEN { for c in 0..CHANNELS { for f in 0..bands { turned[r * INNER + f * CHANNELS + c] = flat.q[r * INNER + c * bands + f] } } }
+    Encoder {
+        first: encoder_conv(m, "encoder.subsampling.layers.0")?,
+        deep1: encoder_conv(m, "encoder.subsampling.layers.2")?,
+        point1: matrix_plain(model_int6(m, "encoder.subsampling.layers.3.weight")?, CHANNELS, CHANNELS),
+        point1_b: model_f32(m, "encoder.subsampling.layers.3.bias")?,
+        deep2: encoder_conv(m, "encoder.subsampling.layers.5")?,
+        point2: matrix_plain(model_int6(m, "encoder.subsampling.layers.6.weight")?, CHANNELS, CHANNELS),
+        point2_b: model_f32(m, "encoder.subsampling.layers.6.bias")?,
+        linear: matrix_plain(Int6 { q: turned, scale: flat.scale }, HIDDEN, INNER),
+        linear_b: model_f32(m, "encoder.subsampling.linear.bias")?,
+        layers: layers,
+    }
+}
+
+fn encoder_five(m: ModelFile, five: FiveTable, name: str) -> Matrix needs { std.sys.Fs } fails { ModelError } {
+    let r = model_record(m, name, "five_value")?
+    matrix_five(five, model_bytes(m, r)?, r.rows, r.cols)?
+}
+
+fn encoder_layer(m: ModelFile, five: FiveTable, l: u64) -> Layer needs { std.sys.Fs } fails { ModelError } {
+    let p = "encoder.layers.$l"
+    let w = model_f32(m, "$p.conv.norm.weight")?
+    let b = model_f32(m, "$p.conv.norm.bias")?
+    let mean = model_f32(m, "$p.conv.norm.running_mean")?
+    let spread = model_f32(m, "$p.conv.norm.running_var")?
+    for c in 0..HIDDEN {
+        w[c] = w[c] / (spread[c] + 0.00001).sqrt()
+        b[c] = b[c] - mean[c] * w[c]
+    }
+    Layer {
+        ff1_norm: encoder_norm(m, "$p.norm_feed_forward1")?,
+        ff1_up: encoder_five(m, five, "$p.feed_forward1.linear1")?,
+        ff1_down: encoder_five(m, five, "$p.feed_forward1.linear2")?,
+        att_norm: encoder_norm(m, "$p.norm_self_att")?,
+        query: encoder_five(m, five, "$p.self_attn.q_proj")?,
+        key: encoder_five(m, five, "$p.self_attn.k_proj")?,
+        value: encoder_five(m, five, "$p.self_attn.v_proj")?,
+        place: encoder_five(m, five, "$p.self_attn.relative_k_proj")?,
+        att_out: encoder_five(m, five, "$p.self_attn.o_proj")?,
+        bias_u: model_f32(m, "$p.self_attn.bias_u")?,
+        bias_v: model_f32(m, "$p.self_attn.bias_v")?,
+        conv_norm: encoder_norm(m, "$p.norm_conv")?,
+        conv_in: encoder_five(m, five, "$p.conv.pointwise_conv1")?,
+        conv_deep: encoder_taps(model_f32(m, "$p.conv.depthwise_conv.weight")?, KERNEL),
+        conv_scale: Norm { w: w, b: b },
+        conv_out: encoder_five(m, five, "$p.conv.pointwise_conv2")?,
+        ff2_norm: encoder_norm(m, "$p.norm_feed_forward2")?,
+        ff2_up: encoder_five(m, five, "$p.feed_forward2.linear1")?,
+        ff2_down: encoder_five(m, five, "$p.feed_forward2.linear2")?,
+        out_norm: encoder_norm(m, "$p.norm_out")?,
+    }
+}
+
+/// `mel` holds MELS numbers per 10 ms; the result HIDDEN numbers per 80 ms.
+///
+/// A step first turns its input into bytes, frames shared out over the
+/// threads, then multiplies, rows shared out. What comes out of a multiply is
+/// kept 64 numbers at a time, all frames together: see matrix_rows.
+pub fn encoder_run(e: Encoder, mel: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let x = encoder_shrink(e, mel)
+    let n = x.len() / HIDDEN
+    let places = encoder_places(n)
+    let slim = packed_new(n, HIDDEN)
+    let wide = packed_new(n, INNER)
+    let y = std.Vec.filled(n * HIDDEN, 0.0f32)
+    let big = std.Vec.filled(n * INNER, 0.0f32)
+    let q = std.Vec.filled(n * HIDDEN, 0.0f32)
+    let k = std.Vec.filled(n * HIDDEN, 0.0f32)
+    let v = std.Vec.filled(n * HIDDEN, 0.0f32)
+    for l in e.layers {
+        encoder_feed(l.ff1_norm, l.ff1_up, l.ff1_down, mut x, mut slim, mut big, mut wide, mut y)
+        encoder_norms(l.att_norm, x, mut slim)
+        matrix_all(l.query, slim, mut q)
+        matrix_all(l.key, slim, mut k)
+        matrix_all(l.value, slim, mut v)
+        std.tasks.par_for_chunks_mut(mut y, 2 * n * 64, |h: u64, mut part: [f32]| -> () { encoder_head(l, places, q, k, v, h, mut part) })
+        encoder_pack(y, mut slim)
+        matrix_all(l.att_out, slim, mut y)
+        encoder_add(mut x, y, 1.0)
+        encoder_norms(l.conv_norm, x, mut slim)
+        std.tasks.par_for_chunks_mut(mut y, n * 64, |b: u64, mut part: [f32]| -> () { encoder_deep(l, slim, b, mut part) })
+        encoder_pack(y, mut slim)
+        matrix_all(l.conv_out, slim, mut y)
+        encoder_add(mut x, y, 1.0)
+        encoder_feed(l.ff2_norm, l.ff2_up, l.ff2_down, mut x, mut slim, mut big, mut wide, mut y)
+        std.tasks.par_for_chunks_mut(mut x, (n + 15) / 16 * HIDDEN, |i: u64, mut part: [f32]| -> () {
+            for t in 0..part.len() / HIDDEN {
+                let row = part[t * HIDDEN..(t + 1) * HIDDEN].to_vec()
+                vector_norm(row, l.out_norm.w, l.out_norm.b, mut part[t * HIDDEN..(t + 1) * HIDDEN])
+            }
+        })
+    }
+    x
+}
+
+/// x = x + down(silu(up(norm x))) / 2; the others are room to work in.
+fn encoder_feed(norm: Norm, up: Matrix, down: Matrix, mut x: [f32], mut slim: Packed, mut big: [f32], mut wide: Packed, mut y: [f32]) needs { std.tasks.Tasks } {
+    encoder_norms(norm, x, mut slim)
+    let some = up.rows / 64 / 16
+    let part_len = some * slim.frames * 64
+    std.tasks.par_for_chunks_mut(mut big, part_len, |i: u64, mut part: [f32]| -> () {
+        matrix_rows(up, slim, i * some, mut part)
+        vector_silu(mut part)
+    })
+    encoder_pack(big, mut wide)
+    matrix_all(down, wide, mut y)
+    encoder_add(mut x, y, 0.5)
+}
+
+/// The layer norm of every frame of x, as input for a multiply.
+fn encoder_norms(norm: Norm, x: [f32], mut p: Packed) needs { std.tasks.Tasks } {
+    let some = packed_some(p)
+    std.tasks.par_for_chunks_mut(mut p.bytes[0..p.frames * (HIDDEN + PACK_GAP)], some * (HIDDEN + PACK_GAP), |i: u64, mut part: [u8]| -> () {
+        let row = std.Vec.filled(HIDDEN, 0.0f32)
+        for k in 0..part.len() / (HIDDEN + PACK_GAP) {
+            let t = i * some + k
+            vector_norm(x[t * HIDDEN..(t + 1) * HIDDEN], norm.w, norm.b, mut row)
+            packed_put(mut part, k, row)
+        }
+    })
+}
+
+/// The result of one multiply as input for the next.
+fn encoder_pack(y: [f32], mut p: Packed) needs { std.tasks.Tasks } {
+    let n = p.frames
+    let cols = p.cols
+    let some = packed_some(p)
+    std.tasks.par_for_chunks_mut(mut p.bytes[0..p.frames * (cols + PACK_GAP)], some * (cols + PACK_GAP), |i: u64, mut part: [u8]| -> () {
+        let row = std.Vec.filled(cols, 0.0f32)
+        for k in 0..part.len() / (cols + PACK_GAP) {
+            let t = i * some + k
+            matrix_frame(y, n, t, mut row)
+            packed_put(mut part, k, row)
+        }
+    })
+}
+
+/// x = x + k y, where y comes from a multiply.
+fn encoder_add(mut x: [f32], y: [f32], k: f32) needs { std.tasks.Tasks } {
+    let n = x.len() / HIDDEN
+    let some = (n + 15) / 16
+    std.tasks.par_for_chunks_mut(mut x, some * HIDDEN, |i: u64, mut part: [f32]| -> () {
+        for t in 0..part.len() / HIDDEN {
+            for b in 0..HIDDEN / 64 {
+                let at = (b * n + i * some + t) * 64
+                vector_add(mut part[t * HIDDEN + b * 64..t * HIDDEN + b * 64 + 64], y[at..at + 64], k)
+            }
+        }
+    })
+}
+
+/// Attention head h: 128 numbers wide, so two runs of 64 in every buffer.
+fn encoder_head(l: Layer, places: Packed, q: [f32], k: [f32], v: [f32], h: u64, mut out: [f32]) {
+    let n = out.len() / HEAD
+    let far = std.Vec.filled(places.frames * HEAD, 0.0f32)
+    matrix_rows(l.place, places, 2 * h, mut far)
+    let root = 1.0 / HEAD.to_f32().sqrt()
+    let share = std.Vec.filled((n + 7) / 8 * 8, 0.0f32)
+    let near_q = std.Vec.filled(64, 0.0f32)
+    let far_q = std.Vec.filled(64, 0.0f32)
+    for i in 0..n {
+        for j in 0..n { share[j] = 0.0 }
+        for half in 0..2 {
+            let b = 2 * h + half
+            let qi = q[(b * n + i) * 64..(b * n + i + 1) * 64]
+            vector_sum(mut near_q, qi, l.bias_u.view_of()[b * 64..b * 64 + 64])
+            vector_sum(mut far_q, qi, l.bias_v.view_of()[b * 64..b * 64 + 64])
+            // Row 0 of `far` is the distance n - 1, from the last frame to the first.
+            let at = (half * places.frames + n - 1 - i) * 64
+            vector_scores(near_q, far_q, k[b * n * 64..(b + 1) * n * 64], far.view_of()[at..at + n * 64], mut share[0..n])
+        }
+        for j in 0..n { share[j] = share[j] * root }
+        for j in n..share.len() { share[j] = -1.0e30 }
+        vector_softmax(mut share)
+        for half in 0..2 {
+            let b = 2 * h + half
+            let to = (half * n + i) * 64
+            for c in 0..64 { out[to + c] = 0.0 }
+            vector_mix(share.view_of()[0..n], v[b * n * 64..(b + 1) * n * 64], mut out[to..to + 64])
+        }
+    }
+}
+
+/// The convolution up to its last multiply, for the 64 channels of block b.
+fn encoder_deep(l: Layer, p: Packed, b: u64, mut out: [f32]) {
+    let n = p.frames
+    let x = std.Vec.filled(n * 64, 0.0f32)
+    let gate = std.Vec.filled(n * 64, 0.0f32)
+    matrix_rows(l.conv_in, p, b, mut x)
+    matrix_rows(l.conv_in, p, b + HIDDEN / 64, mut gate)
+    let open = std.Vec.filled(n * 64, 0.0f32)
+    vector_gate(mut open, x, gate)
+    let w = b * 64
+    for t in 0..n {
+        for c in 0..64 { out[t * 64 + c] = 0.0 }
+        for tap in 0..KERNEL {
+            let from = t + tap
+            if from < KERNEL / 2 || from - KERNEL / 2 >= n { continue }
+            let at = (from - KERNEL / 2) * 64
+            vector_add_each(mut out[t * 64..(t + 1) * 64], l.conv_deep.view_of()[tap * HIDDEN + w..tap * HIDDEN + w + 64], open.view_of()[at..at + 64])
+        }
+        vector_scale(mut out[t * 64..(t + 1) * 64], l.conv_scale.w.view_of()[w..w + 64], l.conv_scale.b.view_of()[w..w + 64])
+    }
+    vector_silu(mut out)
+}
+
+/// Sine and cosine of every distance from n - 1 down to 1 - n.
+fn encoder_places(n: u64) -> Packed needs { std.tasks.Tasks } {
+    let out = packed_new(2 * n - 1, HIDDEN)
+    let speed: Vec<f64> = []
+    for i in 0..HIDDEN / 2 { speed.push((0.0 - 10000.0f64.ln() * (2 * i).to_f64() / HIDDEN.to_f64()).exp()) }
+    let some = packed_some(out)
+    std.tasks.par_for_chunks_mut(mut out.bytes[0..out.frames * (HIDDEN + PACK_GAP)], some * (HIDDEN + PACK_GAP), |i: u64, mut part: [u8]| -> () {
+        let row = std.Vec.filled(HIDDEN, 0.0f32)
+        for k in 0..part.len() / (HIDDEN + PACK_GAP) {
+            let t = i * some + k
+            let far = (n - 1).to_f64() - t.to_f64()
+            for j in 0..HIDDEN / 2 {
+                row[2 * j] = (far * speed[j]).sin().to_f32()
+                row[2 * j + 1] = (far * speed[j]).cos().to_f32()
+            }
+            packed_put(mut part, k, row)
+        }
+    })
+    out
+}
+
+/// The three halving convolutions: 10 ms frames of 128 bands to 80 ms frames of HIDDEN.
+fn encoder_shrink(e: Encoder, mel: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n0 = mel.len() / MELS
+    let n1 = (n0 + 1) / 2
+    let n2 = (n1 + 1) / 2
+    let n3 = (n2 + 1) / 2
+    let f1 = MELS / 2
+    let a = std.Vec.filled(n1 * f1 * CHANNELS, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut a, 8 * f1 * CHANNELS, |i: u64, mut part: [f32]| -> () {
+        for at in 0..part.len() / CHANNELS {
+            let t = i * 8 + at / f1
+            let f = at % f1
+            vector_copy(mut part[at * CHANNELS..(at + 1) * CHANNELS], e.first.b)
+            for k in 0..9 {
+                let tt = 2 * t + k / 3
+                let ff = 2 * f + k % 3
+                if tt == 0 || ff == 0 || tt > n0 || ff > MELS { continue }
+                vector_add(mut part[at * CHANNELS..(at + 1) * CHANNELS], e.first.w.view_of()[k * CHANNELS..(k + 1) * CHANNELS], mel[(tt - 1) * MELS + ff - 1])
+            }
+        }
+        vector_relu(mut part)
+    })
+    let b = std.Vec.filled(n2 * f1 / 2 * CHANNELS, 0.0f32)
+    encoder_halve(e.deep1, e.point1, e.point1_b, a, f1, mut b)
+    let c = std.Vec.filled(n3 * f1 / 4 * CHANNELS, 0.0f32)
+    encoder_halve(e.deep2, e.point2, e.point2_b, b, f1 / 2, mut c)
+    let p = packed_new(n3, INNER)
+    let some = packed_some(p)
+    std.tasks.par_for_chunks_mut(mut p.bytes[0..p.frames * (INNER + PACK_GAP)], some * (INNER + PACK_GAP), |i: u64, mut part: [u8]| -> () {
+        let row = std.Vec.filled(INNER, 0.0f32)
+        for k in 0..part.len() / (INNER + PACK_GAP) {
+            let t = i * some + k
+            vector_copy(mut row, c.view_of()[t * INNER..(t + 1) * INNER])
+            packed_put(mut part, k, row)
+        }
+    })
+    let y = std.Vec.filled(n3 * HIDDEN, 0.0f32)
+    matrix_all(e.linear, p, mut y)
+    let out: Vec<f32> = Vec.with_capacity<f32>(n3 * HIDDEN)
+    for _ in 0..n3 { for v in e.linear_b { out.push(v) } }
+    encoder_add(mut out, y, 1.0)
+    out
+}
+
+/// One 3 x 3 convolution per channel at every second place, then a mix of the channels.
+fn encoder_halve(deep: Norm, point: Matrix, point_b: Vec<f32>, x: [f32], bands: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len() / (bands * CHANNELS)
+    let half = bands / 2
+    std.tasks.par_for_chunks_mut(mut out, 6 * half * CHANNELS, |i: u64, mut part: [f32]| -> () {
+        let y = std.Vec.filled(part.len(), 0.0f32)
+        for at in 0..part.len() / CHANNELS {
+            let t = i * 6 + at / half
+            let f = at % half
+            vector_copy(mut y[at * CHANNELS..(at + 1) * CHANNELS], deep.b)
+            for k in 0..9 {
+                let tt = 2 * t + k / 3
+                let ff = 2 * f + k % 3
+                if tt == 0 || ff == 0 || tt > n || ff > bands { continue }
+                let from = ((tt - 1) * bands + ff - 1) * CHANNELS
+                vector_add_each(mut y[at * CHANNELS..(at + 1) * CHANNELS], deep.w.view_of()[k * CHANNELS..(k + 1) * CHANNELS], x[from..from + CHANNELS])
+            }
+        }
+        matrix_mul(point, y, mut part)
+        for at in 0..part.len() / CHANNELS {
+            vector_add(mut part[at * CHANNELS..(at + 1) * CHANNELS], point_b, 1.0)
+        }
+        vector_relu(mut part)
+    })
+}

@@ -7,7 +7,6 @@ Package {
             "XGrabKey", "XUngrabKey", "XPending", "XNextEvent", "XConnectionNumber",
             "XDefaultScreen", "XRootWindow", "XSync", "XSetErrorHandler",
             "poll", "recv",
-            "@indirect", "dlopen", "dlsym", "readlink", "malloc", "memcpy", "free",
         ]
         linux: Link {
             libs: ["X11"]

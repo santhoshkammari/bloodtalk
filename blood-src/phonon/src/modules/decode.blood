@@ -1,156 +1,29 @@
 namespace phonon.modules
 
-// Speech to text with Phonon-2.5: model file and spectrogram in Blood, encoder
-// and word decoder in Phonon's C libraries. Follows engine_phonon2_cpu.py and
-// segment.py of the Python package. One decode at a time per process.
+// Speech to text with Phonon-2.5, all in Blood: spectrogram, encoder, word
+// decoder. Follows engine_phonon2_cpu.py and segment.py of the Python package.
 
 const RATE: u64 = 16000
-const HIDDEN: u64 = 1024
-const LAYERS: u64 = 24
-const JOINT: u64 = 640
-const BLANK: u64 = 8192
 /// Audio up to this long is decoded in one go; longer audio is cut at pauses.
 const SINGLE: u64 = 35 * RATE
 const BLOCK: u64 = 800
-/// One encoder frame, 80 ms. The library refuses much shorter audio, and no word fits.
+/// One encoder frame, 80 ms. No word fits in less.
 const FRAME: u64 = 1280
 
-const MATRICES: [str; 11] = [
-    "feed_forward1.linear1", "feed_forward1.linear2", "self_attn.q_proj", "self_attn.k_proj",
-    "self_attn.v_proj", "self_attn.o_proj", "self_attn.relative_k_proj", "conv.pointwise_conv1",
-    "conv.pointwise_conv2", "feed_forward2.linear1", "feed_forward2.linear2",
-]
-const VECTORS: [str; 17] = [
-    "norm_feed_forward1.weight", "norm_feed_forward1.bias", "norm_self_att.weight", "norm_self_att.bias",
-    "norm_conv.weight", "norm_conv.bias", "norm_feed_forward2.weight", "norm_feed_forward2.bias",
-    "norm_out.weight", "norm_out.bias", "self_attn.bias_u", "self_attn.bias_v", "conv.depthwise_conv.weight",
-    "conv.norm.weight", "conv.norm.bias", "conv.norm.running_mean", "conv.norm.running_var",
-]
-
-/// A loaded model. Close it with `speech_close`.
+/// A loaded model.
 pub struct Speech {
-    priv lib: phonon.ffi.PhononLib,
-    priv enc: u64,
-    priv tdt: u64,
-    priv matrices: Vec<u64>,
-    priv proj_w: Vec<f32>,
-    priv proj_b: Vec<f32>,
+    priv encoder: Encoder,
+    priv decoder: TokenDecoder,
     priv vocab: Vec<str>,
     priv mel: MelPlan,
 }
 
-pub struct Token {
-    pub id: u64,
-    pub frame: u64,
-    pub frames: u64,
-}
-
-/// Load the folder that holds `model.fermion` and `config.json`, with the C
-/// libraries from `libs`.
-pub fn speech_open(dir: str, libs: str) -> Speech
-    needs { std.sys.Fs, phonon.ffi.CLoader, phonon.ffi.PhononEnc, phonon.ffi.PhononTdt, phonon.ffi.CHeap }
-    fails { ModelError, phonon.ffi.LibraryError, std.sys.IoError }
-{
-    let lib = phonon.ffi.phonon_lib_open(libs)?
-    let want = phonon.ffi.PhononEnc.build_features(lib.enc_build_features)
-    if want & phonon.ffi.PhononEnc.features(lib.enc_features) != want {
-        fail ModelError.Engine { why: "this processor lacks AVX2, which the encoder library needs" }
-    }
-    let threads = decode_threads(try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch { _ => "" }).to_i32()
-    phonon.ffi.PhononEnc.set_threads(lib.enc_set_threads, threads)
+/// Load the folder that holds `model.fermion` and `config.json`.
+pub fn speech_open(dir: str) -> Speech needs { std.sys.Fs, std.tasks.Tasks } fails { ModelError, std.sys.IoError } {
     let vocab = vocab_parse(std.sys.Fs.read(std.path.join(dir, "config.json"))?)?
     if vocab.len() != BLANK { fail ModelError.BadModel { why: "unexpected vocabulary size" } }
-    let m = model_file_parse(std.sys.Fs.read(std.path.join(dir, "model.fermion"))?)?
-    let tdt = tdt_open(lib, m)?
-    phonon.ffi.PhononTdt.set_threads(lib.tdt_set_threads, threads)
-    let enc = phonon.ffi.PhononEnc.create(lib.enc_create, 24, 1024, 4096, 8, 9, 128, 256)
-    let s = Speech {
-        lib: lib,
-        enc: enc,
-        tdt: tdt,
-        matrices: [],
-        proj_w: model_f32(m, "encoder_projector.weight")?,
-        proj_b: model_f32(m, "encoder_projector.bias")?,
-        vocab: vocab,
-        mel: mel_plan(),
-    }
-    encoder_fill(s.lib, m, enc, mut s.matrices)?
-    s
-}
-
-pub fn speech_close(move s: Speech) needs { phonon.ffi.PhononEnc, phonon.ffi.PhononTdt } {
-    phonon.ffi.PhononTdt.destroy(s.lib.tdt_destroy, s.tdt)
-    phonon.ffi.PhononEnc.destroy(s.lib.enc_destroy, s.enc)
-    for h in s.matrices { phonon.ffi.PhononEnc.matrix_free(s.lib.enc_matrix_free, h) }
-}
-
-fn encoder_fill(lib: phonon.ffi.PhononLib, m: ModelFile, enc: u64, mut matrices: Vec<u64>)
-    needs { phonon.ffi.PhononEnc, phonon.ffi.CHeap }
-    fails { ModelError }
-{
-    let sub: Vec<Vec<f32>> = []
-    for n in ["layers.0", "layers.2", "layers.3", "layers.5", "layers.6", "linear"] {
-        sub.push(model_f32(m, "encoder.subsampling.$n.weight")?)
-        sub.push(model_f32(m, "encoder.subsampling.$n.bias")?)
-    }
-    let inv: Vec<f32> = []
-    for i in 0..HIDDEN / 2 {
-        inv.push((0.0 - 10000.0f64.ln() * (2 * i).to_f64() / HIDDEN.to_f64()).exp().to_f32())
-    }
-    let rc = phonon.ffi.PhononEnc.set_subsampling(lib.enc_set_subsampling,
-        enc, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5],
-        sub[6], sub[7], sub[8], sub[9], sub[10], sub[11], inv,
-    )
-    if rc != 0 { fail ModelError.Engine { why: "encoder refused the first layers" } }
-    for l in 0..LAYERS {
-        let table: Vec<u64> = []
-        for n in MATRICES {
-            let r = model_record(m, "encoder.layers.$l.$n", "five_value")?
-            let h = phonon.ffi.PhononEnc.matrix(lib.enc_matrix, r.rows.to_i32(), r.cols.to_i32(), model_bytes(m, r))
-            if h == 0 { fail ModelError.Engine { why: "encoder refused layer $l $n" } }
-            matrices.push(h)
-            table.push(h)
-        }
-        let values: Vec<f32> = []
-        let starts: Vec<u64> = []
-        for n in VECTORS {
-            starts.push(values.len())
-            for x in model_f32(m, "encoder.layers.$l.$n")? { values.push(x) }
-        }
-        let bytes = values.len() * 4
-        let block = phonon.ffi.CHeap.malloc(bytes)
-        if block == 0 { fail ModelError.Engine { why: "out of memory" } }
-        let _same = phonon.ffi.CHeap.copy_f32(block, values, bytes)
-        let pointers: Vec<u64> = []
-        for at in starts { pointers.push(block + at * 4) }
-        // The library copies the vectors, so the block can go right away.
-        let set = phonon.ffi.PhononEnc.set_layer(lib.enc_set_layer, enc, l.to_i32(), table, pointers)
-        phonon.ffi.CHeap.free(block)
-        if set != 0 { fail ModelError.Engine { why: "encoder refused layer $l" } }
-    }
-}
-
-fn tdt_open(lib: phonon.ffi.PhononLib, m: ModelFile) -> u64 needs { phonon.ffi.PhononTdt } fails { ModelError } {
-    let emb = model_int6(m, "decoder.embedding.weight")?
-    let ih0 = model_int6(m, "decoder.lstm.weight_ih_l0")?
-    let hh0 = model_int6(m, "decoder.lstm.weight_hh_l0")?
-    let ih1 = model_int6(m, "decoder.lstm.weight_ih_l1")?
-    let hh1 = model_int6(m, "decoder.lstm.weight_hh_l1")?
-    let proj = model_int6(m, "decoder.decoder_projector.weight")?
-    let head = model_int6(m, "joint.head.weight")?
-    let durations: Vec<i32> = [0, 1, 2, 3, 4]
-    let h = phonon.ffi.PhononTdt.create(lib.tdt_create,
-        emb.scale.len().to_i32(), JOINT.to_i32(), JOINT.to_i32(), head.scale.len().to_i32(), 5, durations, BLANK.to_i32(), 10,
-        emb.q, emb.scale,
-        ih0.q, ih0.scale, model_f16(m, "decoder.lstm.bias_ih_l0")?,
-        hh0.q, hh0.scale, model_f16(m, "decoder.lstm.bias_hh_l0")?,
-        ih1.q, ih1.scale, model_f16(m, "decoder.lstm.bias_ih_l1")?,
-        hh1.q, hh1.scale, model_f16(m, "decoder.lstm.bias_hh_l1")?,
-        proj.q, proj.scale, model_f16(m, "decoder.decoder_projector.bias")?,
-        head.q, head.scale, model_f16(m, "joint.head.bias")?,
-    )
-    if h == 0 { fail ModelError.Engine { why: "word decoder refused the model" } }
-    h
+    let m = model_file_open(std.path.join(dir, "model.fermion"))?
+    Speech { encoder: encoder_open(m)?, decoder: decoder_open(m)?, vocab: vocab, mel: mel_plan() }
 }
 
 fn vocab_parse(data: Vec<u8>) -> Vec<str> fails { ModelError } {
@@ -165,35 +38,15 @@ fn vocab_parse(data: Vec<u8>) -> Vec<str> fails { ModelError } {
     }
 }
 
-/// Python's rule for x86: one thread per core from 6 cores up (or with AMX, or
-/// on AMD), else one per logical processor; at most 16.
-fn decode_threads(cpuinfo: str) -> u64 {
-    let logical: u64 = 0
-    let cores: Set<str> = Set.new()
-    let socket = ""
-    let whole = cpuinfo.contains("AuthenticAMD") || cpuinfo.contains(" amx_tile")
-    for line in cpuinfo.lines() {
-        if line.starts_with("processor") { logical = logical + 1 }
-        if line.starts_with("physical id") { socket = line.clone() }
-        if line.starts_with("core id") { let _new = cores.insert("$socket $line") }
-    }
-    if logical == 0 { return 4 }
-    let n = if cores.len() > 0 && (whole || cores.len() >= 6) { cores.len() } else { logical }
-    std.num.min(n, 16)
-}
-
 /// Text and timed words for 16 kHz mono audio of any length.
-pub fn speech_decode(s: Speech, audio: [f32]) -> phonon.types.DecodeResult
-    needs { phonon.ffi.PhononEnc, phonon.ffi.PhononTdt }
-    fails { ModelError }
-{
+pub fn speech_decode(s: Speech, audio: [f32]) -> phonon.types.DecodeResult needs { std.tasks.Tasks } {
     let texts: Vec<str> = []
     let words: Vec<phonon.types.WordTiming> = []
     let start: u64 = 0
     for end in decode_windows(audio) {
         let part = audio[start..end]
         if part.len() >= FRAME && !decode_silent(part) {
-            let tokens = speech_tokens(s, part)?
+            let tokens = decoder_run(s.decoder, encoder_run(s.encoder, log_mel(s.mel, part)))
             let text = tokens_text(s.vocab, tokens)
             if !text.is_empty() { texts.push(text) }
             tokens_words(s.vocab, tokens, start, part.len(), mut words)
@@ -201,54 +54,6 @@ pub fn speech_decode(s: Speech, audio: [f32]) -> phonon.types.DecodeResult
         start = end
     }
     phonon.types.DecodeResult { text: std.text.join(texts, " "), words: words }
-}
-
-fn speech_tokens(s: Speech, audio: [f32]) -> Vec<Token>
-    needs { phonon.ffi.PhononEnc, phonon.ffi.PhononTdt }
-    fails { ModelError }
-{
-    let mel = log_mel(s.mel, audio)
-    let frames = (mel.len() / MELS).to_i32()
-    let n = phonon.ffi.PhononEnc.out_len(s.lib.enc_out_len, s.enc, frames)
-    if n <= 0 { return [] }
-    let enc = Vec.filled<f32>(n.to_u64() * HIDDEN, 0.0)
-    if phonon.ffi.PhononEnc.forward(s.lib.enc_forward, s.enc, mel, frames, mut enc) != 0 {
-        fail ModelError.Engine { why: "encoder failed" }
-    }
-    let x = project(enc, s.proj_w, s.proj_b)
-    let cap = std.num.max(64, 12 * n.to_u64())
-    let ids = Vec.filled<i32>(cap, 0)
-    let at = Vec.filled<i32>(cap, 0)
-    let len = Vec.filled<i32>(cap, 0)
-    let count = phonon.ffi.PhononTdt.decode_timed(s.lib.tdt_decode_timed, s.tdt, x, n, mut ids, mut at, mut len, cap.to_i32())
-    if count < 0 { fail ModelError.Engine { why: "word decoder failed" } }
-    let out: Vec<Token> = []
-    for i in 0..count.to_u64() {
-        out.push(Token { id: ids[i].to_u64(), frame: at[i].to_u64(), frames: len[i].to_u64() })
-    }
-    out
-}
-
-/// Encoder output (1024 wide) times the projection matrix, plus bias: 640 wide.
-fn project(enc: [f32], w: [f32], b: [f32]) -> Vec<f32> {
-    let n = enc.len() / HIDDEN
-    let out = Vec.with_capacity<f32>(n * JOINT)
-    for t in 0..n {
-        for o in 0..JOINT {
-            let sum = std.simd.f32x8.splat(0.0)
-            let k: u64 = 0
-            while k < HIDDEN {
-                sum = std.simd.f32x8.fma(
-                    std.simd.f32x8.load_slice(enc, t * HIDDEN + k),
-                    std.simd.f32x8.load_slice(w, o * HIDDEN + k),
-                    sum,
-                )
-                k = k + 8
-            }
-            out.push(std.simd.f32x8.reduce_add(sum) + b[o])
-        }
-    }
-    out
 }
 
 fn decode_silent(audio: [f32]) -> bool {
@@ -375,11 +180,4 @@ test "long audio is cut in the middle of its pause" {
     assert steady.len() == 2 && steady[0] == 30 * RATE
     for i in 27 * RATE..28 * RATE { audio[i] = 0.0 }
     assert decode_windows(audio)[0] == 27 * RATE + RATE / 2
-}
-
-test "thread count follows the processor" {
-    let four = "processor\t: 0\nphysical id\t: 0\ncore id\t: 0\nprocessor\t: 1\nphysical id\t: 0\ncore id\t: 0\n"
-    assert decode_threads(four) == 2
-    assert decode_threads("AuthenticAMD\n$four") == 1
-    assert decode_threads("") == 4
 }

@@ -33,15 +33,15 @@ pub fn wav_samples(b: [u8]) -> Option<Vec<f32>> {
 
 fn ms_since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1000000 }
 
-pub fn main() fails { phonon.modules.ModelError, phonon.ffi.LibraryError, std.sys.IoError } {
-    provide { std.Unsafe } { provide { std.sys.Host, phonon.ffi.PhononEnc, phonon.ffi.PhononTdt, phonon.ffi.CHeap, phonon.ffi.CLoader } {
+pub fn main() fails { phonon.modules.ModelError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 2 {
             std.sys.Stdio.eprintln("usage: transcribe MODEL_DIR FILE.wav...")
             return
         }
         let t = std.perf.now_ns()
-        let s = phonon.modules.speech_open(args[0], phonon.ffi.phonon_lib_dir())?
+        let s = phonon.modules.speech_open(args[0])?
         std.sys.Stdio.eprintln("load ${ms_since(t)} ms")
         for i in 1..args.len() {
             let .Some(audio) = wav_samples(std.sys.Fs.read(args[i])?) else {
@@ -49,15 +49,14 @@ pub fn main() fails { phonon.modules.ModelError, phonon.ffi.LibraryError, std.sy
                 continue
             }
             let t1 = std.perf.now_ns()
-            let r = phonon.modules.speech_decode(s, audio)?
+            let r = phonon.modules.speech_decode(s, audio)
             std.sys.Stdio.eprintln("decode ${ms_since(t1)} ms")
             std.sys.Stdio.write_out("${r.text}\n")?
             if std.sys.Env.var("PHONON_WORDS").is_some() {
                 for w in r.words { std.sys.Stdio.write_out("${w.start_ms} ${w.end_ms} ${w.word}\n")? }
             }
         }
-        phonon.modules.speech_close(move s)
-    } }
+    }
 }
 
 test "wav reader takes 16 kHz mono and refuses the rest" {

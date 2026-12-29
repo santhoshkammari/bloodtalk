@@ -27,10 +27,10 @@ Blood language. No Python in the final product. Python source at
 - src/modules/engine.blood — engine process control (start/stop/status, pid, log tail)
 - src/modules/segmenter.blood — pause segmentation + tiered live segmentation (port of live_decode.py)
 - src/modules/transcripts.blood — save/load/list/prune/search transcripts (port of transcripts.py)
-- src/ffi/phonon_engine.blood — Phonon's C encoder and word decoder, loaded at run time from native/
 - src/modules/model_file.blood — reads model.fermion
 - src/modules/mel.blood    — audio -> log-mel spectrogram
-- src/modules/decode.blood — speech_open / speech_decode / speech_close: 16k audio -> DecodeResult, in process
+- src/modules/decode.blood — speech_open / speech_decode: 16k audio -> DecodeResult, in process
+- src/modules/{matrix,vector,encoder,token_decoder}.blood — the neural network behind it
 - src/transcribe.blood     — command: transcribe MODEL_DIR FILE.wav...
 - src/modules/hotkeys.blood — hotkey spec parse/label + X11 grab orchestration (port of hotkey.py + dictate.py grab fns)
 - src/modules/hud.blood    — HUD state machine (stages: listening/decoding/idle) — pure logic, no windowing
