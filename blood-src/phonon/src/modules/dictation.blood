@@ -1,0 +1,433 @@
+namespace phonon.modules
+
+// The dictation engine: hold the shortcut, speak, let go, and the text is
+// typed into the focused window (port of dictate.py).
+//
+// Four threads share one `Live` behind a lock:
+//   main     the X connection: shortcuts and the status pill
+//   capture  reads the microphone all the time, keeps audio only while recording
+//   decoder  runs the model, one stretch at a time
+//   output   saves the text, then pastes or types it (a paste takes about a
+//            second, because the clipboard is restored after it)
+
+/// Shorter recordings are dropped.
+const MIN_SEC: f64 = 0.3
+/// 100 ms of audio.
+const CHUNK: u32 = 1600
+/// If the microphone has not delivered the last chunk this long after the
+/// release, finish without it.
+const RELEASE_LIMIT_NS: u64 = 500000000
+
+struct Active { id: u64, path: str, released: Option<u64> }
+
+struct Live {
+    queue: LiveQueue,
+    active: Option<Active>,
+    hud: HudState,
+    /// Counts changes, so the same state twice is shown twice.
+    hud_changes: u64,
+    latest: str,
+}
+
+enum Output { Finished { recording: Recording }, PasteLatest }
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn seconds_text(s: f64, digits: u64) -> str {
+    let scale: u64 = if digits == 1 { 10 } else { 100 }
+    let n = (s * scale.to_f64() + 0.5).to_u64()
+    let rest = n % scale
+    if digits == 1 || rest >= 10 { "${n / scale}.$rest" } else { "${n / scale}.0$rest" }
+}
+
+fn show_state(mut st: Live, state: HudState) {
+    st.hud = state
+    st.hud_changes += 1
+}
+
+// ---------------------------------------------------------------- recording
+
+fn recording_start(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let made: Option<str> = try { .Some(pcm_create(audio_directory())?) } catch { std.sys.IoError { .. } => .None }
+    let kept = made.is_some()
+    let path = made ?? ""
+    std.sync.Shared.with_mutex(live, |mut b| {
+        let id = b[0].queue.start(if kept { .Some(path.clone()) } else { .None }, false)
+        b[0].active = .Some(Active { id: id, path: path.clone(), released: .None })
+        show_state(mut b[0], .Listening)
+    })
+    if !kept { say("cannot keep a copy of the audio on disk") }
+    say("● REC  speak...")
+}
+
+/// The key was let go: the capture thread adds the chunk in flight and ends
+/// the recording, so the last word is not cut.
+fn recording_release(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) {
+    let now = std.perf.now_ns()
+    std.sync.Shared.with_mutex(live, |mut b| {
+        if b[0].active is .Some(a) {
+            b[0].active = .Some(Active { id: a.id, path: a.path.clone(), released: .Some(now) })
+            show_state(mut b[0], .Working)
+        }
+    })
+}
+
+fn recording_finish(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, id: u64) needs { std.sys.Stdio } {
+    let seconds: Option<f64> = std.sync.Shared.with_mutex(live, |mut b| {
+        b[0].active = .None
+        b[0].queue.finish(id, MIN_SEC)
+    })
+    if seconds is .Some(s) { say("■ ${seconds_text(s, 1)}s  finishing...") }
+}
+
+/// The recording that should get the next chunk, as (id, file, let go).
+fn recording_now(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) -> Option<(u64, str, bool)> {
+    std.sync.Shared.with_mutex(live, |mut b| {
+        if b[0].active is .Some(a) { .Some((a.id, a.path.clone(), a.released.is_some())) } else { .None }
+    })
+}
+
+/// End a recording whose last chunk never came.
+fn recording_overdue(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    let late: Option<u64> = std.sync.Shared.with_mutex(live, |mut b| {
+        if b[0].active is .Some(a) && a.released is .Some(t) && now - t > RELEASE_LIMIT_NS { .Some(a.id) } else { .None }
+    })
+    if late is .Some(id) {
+        recording_finish(live, id)
+        let _ = wake.try_send(true)
+    }
+}
+
+// ------------------------------------------------------------------ capture
+
+fn capture_chunk(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>, move samples: Vec<f32>) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((id, path, last)) = recording_now(live) else { return }
+    let written = path.len() == 0 || (try { pcm_append(path, samples)?; true } catch { std.sys.IoError { .. } => false })
+    let chunk = phonon.types.Chunk { samples: move samples, rate: 16000 }
+    std.sync.Shared.with_mutex(live, |mut b| {
+        // The main thread may have ended it meanwhile.
+        if b[0].active is .Some(a) && a.id == id {
+            b[0].queue.feed(id, chunk)
+            if !written { b[0].queue.error(id, "could not write the audio file") }
+        }
+    })
+    if last { recording_finish(live, id) }
+    let _ = wake.try_send(true)
+}
+
+fn capture_run(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>, device: Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { phonon.ffi.AudioError, std.sys.IoError } {
+    let mic = phonon.ffi.audio_start_capture(16000, 1, device)?
+    while true {
+        let samples = phonon.ffi.audio_read_chunk(mut mic, CHUNK) ?? Vec.new()
+        if samples.len() < CHUNK.to_u64() { break }
+        capture_chunk(live, wake, move samples)
+    }
+    phonon.ffi.audio_stop(move mic)?
+}
+
+fn capture_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>, device: Option<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let told = false
+    while true {
+        let began = std.perf.now_ns()
+        try { capture_run(live, wake, device)? } catch {
+            phonon.ffi.AudioError.MissingTool { tool } => say("microphone: $tool is not installed (sudo apt install alsa-utils)"),
+            std.sys.IoError { .. } => say("microphone: could not start arecord"),
+        }
+        // Said once, not every two seconds while there is no microphone.
+        if std.perf.now_ns() - began > 10000000000 { told = false }
+        if !told { say("microphone stopped; trying again every 2 s") }
+        told = true
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+}
+
+// ------------------------------------------------------------------ decoder
+
+/// Put a recording left behind by a crash in the queue.
+fn recover(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let audio = try { pcm_read(path)? } catch { std.sys.IoError { .. } => { say("could not read $path"); return } }
+    let id = std.sync.Shared.with_mutex(live, |mut b| b[0].queue.start(.Some(path.clone()), true))
+    let at: u64 = 0
+    while at < audio.len() {
+        let end = std.num.min(at + CHUNK.to_u64(), audio.len())
+        let part: Vec<f32> = Vec.new()
+        for x in audio[at..end] { part.push(x) }
+        let chunk = phonon.types.Chunk { samples: part, rate: 16000 }
+        std.sync.Shared.with_mutex(live, |mut b| b[0].queue.feed(id, chunk))
+        at = end
+    }
+    std.sync.Shared.with_mutex(live, |mut b| { let _ = b[0].queue.finish(id, MIN_SEC) })
+}
+
+fn decoder_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>, out: std.sync.Channel<Output>, speech: Speech,
+                leftovers: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let recovered: u64 = 0
+    while true {
+        let step = std.sync.Shared.with_mutex(live, |mut b| b[0].queue.next())
+        match step {
+            .Decode { job, audio } => {
+                let heard = speech_decode(speech, pad_short(move audio))
+                std.sync.Shared.with_mutex(live, |mut b| b[0].queue.apply(job, heard))
+            }
+            .Complete { recording } => { let _ = out.send(Output.Finished { recording: move recording }) }
+            .Idle => {
+                if recovered < leftovers.len() {
+                    recover(live, leftovers[recovered])
+                    recovered += 1
+                } else {
+                    try { let _ = wake.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- output
+
+/// What to type: separate dictations get a space between them.
+fn with_separator(text: str, at_line_start: bool) -> str {
+    if at_line_start || text.starts_with(" ") || text.starts_with("\n") { text.clone() } else { " $text" }
+}
+
+fn insert_text(text: str, paste: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if paste && phonon.ffi.clipboard.paste_text(text) { return }
+    if !phonon.ffi.clipboard.type_keys(text) { say("typing failed: is xdotool installed?") }
+}
+
+fn output_recording(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, r: Recording, paste: bool, mut at_line_start: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let end: HudState = .Done
+    if r.session.discarded {
+        if !r.recovered { say("…too short, ignored") }
+        r.session.delete_audio()
+    } else {
+        let text = r.session.text()
+        let saved = true
+        if !r.recovered {
+            let after = std.perf.now_ns().to_f64() / 1000000000.0 - r.session.released_at
+            say("  ${r.session.windows.len()} segment(s), ready ${seconds_text(after, 2)}s after release")
+        }
+        if text.len() > 0 {
+            saved = try { let _ = transcript_save(transcript_directory(), text, TRANSCRIPT_RETENTION_DAYS)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !saved { say("could not save the transcript") }
+            say(if r.recovered { "recovered: $text" } else { "> $text" })
+            std.sync.Shared.with_mutex(live, |mut b| { b[0].latest = text.clone() })
+            if !r.recovered {
+                insert_text(with_separator(text, at_line_start), paste)
+                at_line_start = text.ends_with("\n")
+            }
+        } else if !r.recovered { say("…nothing heard") }
+        for e in r.session.errors { say("transcription problem: $e") }
+        if r.session.errors.len() > 0 { end = .Failed } else if saved { r.session.delete_audio() }
+    }
+    if r.recovered { return }
+    // A new recording may already be running; its state stays on screen.
+    std.sync.Shared.with_mutex(live, |mut b| { if b[0].active.is_none() { show_state(mut b[0], end) } })
+}
+
+fn output_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, out: std.sync.Channel<Output>, paste: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let at_line_start = true
+    while true {
+        let next = try { out.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match next {
+            .Finished { recording } => output_recording(live, recording, paste, mut at_line_start),
+            .PasteLatest => {
+                let text = std.sync.Shared.with_mutex(live, |mut b| b[0].latest.clone())
+                if text.len() == 0 { say("no saved transcript yet") } else { insert_text(text, paste) }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- shortcuts
+
+/// What a press or release of the shortcut means. Holding records until the
+/// release; a tap shorter than `tap_ns` keeps recording until the next tap.
+struct Trigger { tap_ns: u64, down: bool, hands_free: bool, pressed_at: u64 }
+
+@derive(Copy, Eq, Show)
+enum Act { Nothing, Start, HandsFree, Finish }
+
+fn Trigger.press(mut t: Trigger, now: u64) -> Act {
+    // Auto-repeat sends more presses while the key is held.
+    if t.down { return .Nothing }
+    t.down = true
+    if t.hands_free { return .Nothing }
+    t.pressed_at = now
+    .Start
+}
+
+fn Trigger.release(mut t: Trigger, now: u64) -> Act {
+    if !t.down { return .Nothing }
+    t.down = false
+    if !t.hands_free && now - t.pressed_at < t.tap_ns {
+        t.hands_free = true
+        return .HandsFree
+    }
+    t.hands_free = false
+    .Finish
+}
+
+fn keycode_of(d: std.ffi.MutPtr<u8>, name: str) -> Option<u32> needs { phonon.ffi.xlib } {
+    try { phonon.ffi.x11_keysym_to_keycode(d, name)? } catch { std.Malformed { .. } => .None }
+}
+
+struct Screen {
+    d: std.ffi.MutPtr<u8>,
+    key: u32,
+    /// 0 when another app owns Ctrl+Alt+V.
+    paste_key: u32,
+    /// Empty when the pill is switched off.
+    hud: Vec<Hud>,
+}
+
+/// Connect to X and take the shortcuts; says why when that fails.
+fn screen_open(set: AppSettings, spec: phonon.types.HotkeySpec, label: str) -> Option<Screen>
+    needs { std.sys.Stdio, phonon.ffi.xlib, phonon.ffi.xdraw } {
+    let .Some(d) = phonon.ffi.x11_connect() else { say("cannot connect to the X display"); return .None }
+    let mask = phonon.ffi.x11_modifier_mask(spec.modifiers) ?? 0
+    let .Some(key) = keycode_of(d, hotkey_keysym(spec.key)) else {
+        say("cannot use hotkey $label: no such key on this keyboard")
+        return .None
+    }
+    if !phonon.ffi.x11_grab_key(d, key, mask) {
+        say("cannot grab $label: another app owns the shortcut")
+        return .None
+    }
+    let paste_key = keycode_of(d, "v") ?? 0
+    let paste_ok = paste_key != 0 && phonon.ffi.x11_grab_key(d, paste_key, 12)
+    if !paste_ok { say("Ctrl+Alt+V unavailable: another app owns the shortcut") }
+    let hud: Vec<Hud> = Vec.new()
+    if set.hud { hud.push(hud_open(d)) }
+    .Some(Screen { d: d, key: key, paste_key: if paste_ok { paste_key } else { 0 }, hud: move hud })
+}
+
+/// Run the engine until it is stopped. Returns the exit code when it cannot
+/// start; the reason is the last line of the log.
+pub fn dictation_run(model_dir: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+            phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+    if engine_running_pid() is .Some(pid) {
+        say("cannot start: already running (pid $pid)")
+        return 1
+    }
+    try { engine_claim()? } catch { std.sys.IoError { .. } => say("could not write the pid file") }
+    let set = settings_load(.None)
+    let label = hotkey_label(set.hotkey) ?? set.hotkey.clone()
+    let spec = try { hotkey_parse(set.hotkey)? } catch {
+        e => { say("cannot use hotkey $label: ${hotkey_error_text(e)}"); return 1 }
+    }
+
+    let t = std.perf.now_ns()
+    say("loading the speech model...")
+    let speech = try { speech_open(model_dir)? } catch {
+        ModelError.BadModel { why } => { say("cannot use the speech model in $model_dir: $why"); return 1 }
+        std.sys.IoError { .. } => { say("cannot read the speech model in $model_dir"); return 1 }
+    }
+    say("model ready in ${seconds_text((std.perf.now_ns() - t).to_f64() / 1000000000.0, 2)}s")
+
+    // Listed before the shortcut works, so a new recording is never among them.
+    let leftovers = pcm_leftovers(audio_directory()) ?? Vec.new()
+    let history = transcript_directory()
+    try { transcript_prune(history, TRANSCRIPT_RETENTION_DAYS)? } catch { std.sys.IoError { .. } => () }
+
+    let .Some(screen) = screen_open(set, spec, label) else { return 1 }
+
+    let first: Vec<Live> = Vec.new()
+    first.push(Live {
+        queue: LiveQueue.new(set.pause_sec, set.fine_pause_sec), active: .None, hud: .Hidden, hud_changes: 0,
+        latest: transcript_latest(history),
+    })
+    let live = std.sync.Shared.new_mutex<Vec<Live>>(move first)
+    let wake = std.sync.Channel.new<bool>(1)
+    let out = std.sync.Channel.unbounded<Output>()
+    let trigger = Trigger { tap_ns: (set.tap_sec * 1000000000.0).to_u64(), down: false, hands_free: false, pressed_at: 0 }
+    let paste = set.insert != "type"
+    say("ready: hold $label to dictate${if screen.paste_key != 0 { "; Ctrl+Alt+V types the latest transcript" } else { "" }}")
+    scope {
+        let capture = fork { capture_loop(live, wake, set.device) }
+        let decoder = fork { decoder_loop(live, wake, out, speech, leftovers) }
+        let output = fork { output_loop(live, out, paste) }
+        shortcut_loop(mut screen, live, wake, out, mut trigger, label)
+        capture.join()
+        decoder.join()
+        output.join()
+    }
+    wake.release()
+    out.release()
+    live.release_mutex()
+    0
+}
+
+/// The X loop. It never returns: a stop signal, or losing the X connection,
+/// ends the program. A recording in progress is recovered at the next start.
+fn shortcut_loop(mut screen: Screen, live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, wake: std.sync.Channel<bool>, out: std.sync.Channel<Output>,
+                 mut trigger: Trigger, label: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+    let d = screen.d
+    let paste_down = false
+    let shown: u64 = 0
+    let busy = false
+    while true {
+        if phonon.ffi.x11_next_event(d, if busy { 30 } else { 500 }) is .Some(ev) {
+            let now = std.perf.now_ns()
+            if ev.type == 2 && ev.keycode == screen.key {
+                if trigger.press(now) == .Start { recording_start(live) }
+            } else if ev.type == 3 && ev.keycode == screen.key && !phonon.ffi.x11_key_down(d, screen.key) {
+                match trigger.release(now) {
+                    .HandsFree => say("  (hands-free session on — tap $label again to transcribe)"),
+                    .Finish => recording_release(live),
+                    _ => (),
+                }
+            } else if ev.type == 2 && ev.keycode == screen.paste_key {
+                if !paste_down { let _ = out.send(Output.PasteLatest) }
+                paste_down = true
+            } else if ev.type == 3 && ev.keycode == screen.paste_key {
+                paste_down = phonon.ffi.x11_key_down(d, screen.paste_key)
+            } else if ev.type == 12 && screen.hud.len() > 0 { hud_paint(screen.hud[0]) }
+        }
+        recording_overdue(live, wake)
+        let (state, changes, active) = std.sync.Shared.with_mutex(live, |mut b| (b[0].hud, b[0].hud_changes, b[0].active.is_some()))
+        let visible = state == .Listening || state == .Working
+        if screen.hud.len() > 0 {
+            let now = std.perf.now_ns()
+            if changes != shown { hud_set(mut screen.hud[0], state, now) }
+            visible = hud_tick(mut screen.hud[0], now)
+        }
+        shown = changes
+        busy = visible || active
+    }
+}
+
+// -------------------------------------------------------------------- tests
+
+test "hold, tap and second tap" {
+    let t = Trigger { tap_ns: 400, down: false, hands_free: false, pressed_at: 0 }
+    assert t.press(1000) == .Start
+    assert t.press(1100) == .Nothing
+    assert t.release(1500) == .Finish
+    assert t.release(1501) == .Nothing
+    assert t.press(2000) == .Start
+    assert t.release(2100) == .HandsFree
+    assert t.press(9000) == .Nothing
+    assert t.release(9050) == .Finish
+    assert t.press(9900) == .Start
+}
+
+test "a space separates dictations" {
+    assert with_separator("hi", true) == "hi"
+    assert with_separator("hi", false) == " hi"
+    assert with_separator("\nhi", false) == "\nhi"
+}
+
+test "seconds are rounded for the log" {
+    assert seconds_text(4.26, 1) == "4.3"
+    assert seconds_text(0.063, 2) == "0.06"
+    assert seconds_text(1.999, 2) == "2.00"
+}

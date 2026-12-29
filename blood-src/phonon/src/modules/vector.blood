@@ -1,0 +1,293 @@
+namespace phonon.modules
+
+// Eight floats at a time: the small maths the encoder and word decoder share.
+
+/// e to the power v, to about seven digits; below -87 it is next to nothing.
+@inline
+pub fn vector_exp(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.clamp(v, -87.0, 88.0)
+    // x = n ln 2 + r, with n whole and r within half a ln 2 of zero.
+    let shift = std.simd.f32x8.splat(12582912.0)
+    let n = std.simd.f32x8.fma(x, std.simd.f32x8.splat(1.44269504), shift) - shift
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693359375), x)
+    r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(0.00021219444), r)
+    let p = std.simd.f32x8.splat(0.0013888889)
+    for c in [0.008333333f32, 0.041666667f32, 0.16666667f32, 0.5f32, 1.0f32, 1.0f32] {
+        p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(c))
+    }
+    let bits = [0u8; 32]
+    std.simd.i32x8.store((std.simd.f32x8.to_i32(n) + std.simd.i32x8.splat(127)) << 23, mut bits, 0)
+    p * std.simd.f32x8.load(bits, 0)
+}
+
+pub fn vector_dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let b = b[0..n]
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i < n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i = i + 32
+    }
+    std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+}
+
+pub fn vector_copy(mut y: [f32], x: [f32]) {
+    let i: u64 = 0
+    while i < y.len() { std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i), mut y, i); i = i + 8 }
+}
+
+/// y = y + k x
+pub fn vector_add(mut y: [f32], x: [f32], k: f32) {
+    let x = x[0..y.len()]
+    let f = std.simd.f32x8.splat(k)
+    let i: u64 = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(f, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i = i + 8
+    }
+}
+
+/// y = y + k x, value by value.
+pub fn vector_add_each(mut y: [f32], k: [f32], x: [f32]) {
+    let i: u64 = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(k, i), std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i = i + 8
+    }
+}
+
+/// y = y k + b, value by value.
+pub fn vector_scale(mut y: [f32], k: [f32], b: [f32]) {
+    let i: u64 = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(y, i), std.simd.f32x8.load_slice(k, i), std.simd.f32x8.load_slice(b, i)), mut y, i)
+        i = i + 8
+    }
+}
+
+pub fn vector_sum(mut y: [f32], a: [f32], b: [f32]) {
+    let i: u64 = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(a, i) + std.simd.f32x8.load_slice(b, i), mut y, i)
+        i = i + 8
+    }
+}
+
+/// y[j] = y[j] + a . p[j] + b . q[j] for rows p[j], q[j] as long as a; four rows at a time.
+pub fn vector_scores(a: [f32], b: [f32], p: [f32], q: [f32], mut y: [f32]) {
+    let n = a.len()
+    let j: u64 = 0
+    while j + 4 <= y.len() {
+        let p4 = p[j * n..(j + 4) * n]
+        let q4 = q[j * n..(j + 4) * n]
+        let s0 = std.simd.f32x8.splat(0.0)
+        let s1 = s0
+        let s2 = s0
+        let s3 = s0
+        let i: u64 = 0
+        while i < n {
+            let u = std.simd.f32x8.load_slice(a, i)
+            let v = std.simd.f32x8.load_slice(b, i)
+            s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(q4, i), std.simd.f32x8.fma(u, std.simd.f32x8.load_slice(p4, i), s0))
+            s1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(q4, n + i), std.simd.f32x8.fma(u, std.simd.f32x8.load_slice(p4, n + i), s1))
+            s2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(q4, 2 * n + i), std.simd.f32x8.fma(u, std.simd.f32x8.load_slice(p4, 2 * n + i), s2))
+            s3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(q4, 3 * n + i), std.simd.f32x8.fma(u, std.simd.f32x8.load_slice(p4, 3 * n + i), s3))
+            i = i + 8
+        }
+        y[j] = y[j] + std.simd.f32x8.reduce_add(s0)
+        y[j + 1] = y[j + 1] + std.simd.f32x8.reduce_add(s1)
+        y[j + 2] = y[j + 2] + std.simd.f32x8.reduce_add(s2)
+        y[j + 3] = y[j + 3] + std.simd.f32x8.reduce_add(s3)
+        j = j + 4
+    }
+    while j < y.len() {
+        y[j] = y[j] + vector_dot(a, p[j * n..(j + 1) * n]) + vector_dot(b, q[j * n..(j + 1) * n])
+        j = j + 1
+    }
+}
+
+/// y = y + the sum of the rows of p, each times its share; four rows at a time.
+pub fn vector_mix(share: [f32], p: [f32], mut y: [f32]) {
+    let n = y.len()
+    let j: u64 = 0
+    while j + 4 <= share.len() {
+        let p4 = p[j * n..(j + 4) * n]
+        let a = std.simd.f32x8.splat(share[j])
+        let b = std.simd.f32x8.splat(share[j + 1])
+        let c = std.simd.f32x8.splat(share[j + 2])
+        let d = std.simd.f32x8.splat(share[j + 3])
+        let i: u64 = 0
+        while i < n {
+            let s = std.simd.f32x8.fma(a, std.simd.f32x8.load_slice(p4, i), std.simd.f32x8.load_slice(y, i))
+            s = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(p4, n + i), s)
+            s = std.simd.f32x8.fma(c, std.simd.f32x8.load_slice(p4, 2 * n + i), s)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(d, std.simd.f32x8.load_slice(p4, 3 * n + i), s), mut y, i)
+            i = i + 8
+        }
+        j = j + 4
+    }
+    while j < share.len() {
+        vector_add(mut y, p[j * n..(j + 1) * n], share[j])
+        j = j + 1
+    }
+}
+
+/// x / (1 + e^-x) times gate or itself: SiLU when `gate` is `x`, GLU when it is the other half.
+pub fn vector_gate(mut y: [f32], x: [f32], gate: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let i: u64 = 0
+    while i < y.len() {
+        let g = one + vector_exp(std.simd.f32x8.neg(std.simd.f32x8.load_slice(gate, i)))
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) / g, mut y, i)
+        i = i + 8
+    }
+}
+
+pub fn vector_silu(mut y: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let i: u64 = 0
+    while i < y.len() {
+        let v = std.simd.f32x8.load_slice(y, i)
+        std.simd.f32x8.store_slice(v / (one + vector_exp(std.simd.f32x8.neg(v))), mut y, i)
+        i = i + 8
+    }
+}
+
+pub fn vector_relu(mut y: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(y, i), zero), mut y, i)
+        i = i + 8
+    }
+}
+
+/// Turns y into shares that add up to 1. `y` may be padded with -inf-like values to a multiple of 8.
+pub fn vector_softmax(mut y: [f32]) {
+    let most = std.simd.f32x8.splat(-1.0e30)
+    let i: u64 = 0
+    while i < y.len() {
+        most = std.simd.f32x8.max(most, std.simd.f32x8.load_slice(y, i))
+        i = i + 8
+    }
+    let top = std.simd.f32x8.splat(std.simd.f32x8.reduce_max(most))
+    let sum = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < y.len() {
+        let e = vector_exp(std.simd.f32x8.load_slice(y, i) - top)
+        sum = sum + e
+        std.simd.f32x8.store_slice(e, mut y, i)
+        i = i + 8
+    }
+    let k = std.simd.f32x8.splat(1.0 / std.simd.f32x8.reduce_add(sum))
+    i = 0
+    while i < y.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, i) * k, mut y, i)
+        i = i + 8
+    }
+}
+
+/// Layer norm: x to mean 0 and spread 1, then times w plus b.
+pub fn vector_norm(x: [f32], w: [f32], b: [f32], mut y: [f32]) {
+    let n = x.len()
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n { sum = sum + std.simd.f32x8.load_slice(x, i); i = i + 8 }
+    let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / n.to_f32())
+    let sq = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < n {
+        let d = std.simd.f32x8.load_slice(x, i) - mean
+        sq = std.simd.f32x8.fma(d, d, sq)
+        i = i + 8
+    }
+    let k = std.simd.f32x8.splat(1.0 / (std.simd.f32x8.reduce_add(sq) / n.to_f32() + 0.00001).sqrt())
+    i = 0
+    while i < n {
+        let d = (std.simd.f32x8.load_slice(x, i) - mean) * k
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(d, std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(b, i)), mut y, i)
+        i = i + 8
+    }
+}
+
+/// One LSTM step. `gates` holds, one after the other and each as long as h, the
+/// rows for: let the new value in, keep the old one, the new value, show it.
+pub fn vector_lstm(gates: [f32], mut h: [f32], mut c: [f32]) {
+    let n = h.len()
+    let one = std.simd.f32x8.splat(1.0)
+    let two = std.simd.f32x8.splat(2.0)
+    let i: u64 = 0
+    while i < n {
+        let take = one / (one + vector_exp(std.simd.f32x8.neg(std.simd.f32x8.load_slice(gates, i))))
+        let keep = one / (one + vector_exp(std.simd.f32x8.neg(std.simd.f32x8.load_slice(gates, n + i))))
+        let v = std.simd.f32x8.load_slice(gates, 2 * n + i)
+        let new = one - two / (one + vector_exp(v + v))
+        let show = one / (one + vector_exp(std.simd.f32x8.neg(std.simd.f32x8.load_slice(gates, 3 * n + i))))
+        let cell = std.simd.f32x8.fma(keep, std.simd.f32x8.load_slice(c, i), take * new)
+        std.simd.f32x8.store_slice(cell, mut c, i)
+        std.simd.f32x8.store_slice(show * (one - two / (one + vector_exp(cell + cell))), mut h, i)
+        i = i + 8
+    }
+}
+
+/// Place of the largest value, the first if there are several.
+pub fn vector_top(x: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..x.len() { if x[i] > x[best] { best = i } }
+    best
+}
+
+test "exp, softmax and norm" {
+    let v = std.simd.f32x8.to_array(vector_exp(std.simd.f32x8.from_array([0.0, 1.0, -1.0, 10.0, -20.0, 0.3, 80.0, -200.0])))
+    let want = [1.0f64, 2.718281828, 0.367879441, 22026.4658, 0.00000000206115362, 1.349858808, 5.54062238e34, 0.0]
+    for i in 0..8 { assert (v[i].to_f64() - want[i]).abs() <= want[i] * 0.000001 + 1.0e-37 }
+    let y: Vec<f32> = [1.0, 2.0, 3.0, -1.0e9, -1.0e9, -1.0e9, -1.0e9, -1.0e9]
+    vector_softmax(mut y)
+    assert (y[2] - 0.66524096).abs() < 0.000001 && y[4] < 0.000001
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let z = std.Vec.filled(8, 0.0f32)
+    vector_norm(x, std.Vec.filled(8, 2.0f32), std.Vec.filled(8, 1.0f32), mut z)
+    assert (z[7] - 4.0550470).abs() < 0.00001
+}
+
+test "scores and mix match plain sums" {
+    let n: u64 = 128
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    for i in 0..n { a.push(((i * 37 + 11) % 101).to_f32() / 50.0 - 1.0); b.push(((i * 53 + 7) % 97).to_f32() / 48.0 - 1.0) }
+    let p: Vec<f32> = []
+    let q: Vec<f32> = []
+    for i in 0..n * 8 { p.push(((i * 29 + 3) % 89).to_f32() / 44.0 - 1.0); q.push(((i * 31 + 5) % 83).to_f32() / 41.0 - 1.0) }
+    let y = std.Vec.filled(7, 0.0f32)
+    vector_scores(a, b, p, q, mut y)
+    for j in 0..7 {
+        let sum: f64 = 0.0
+        for i in 0..n { sum = sum + a[i].to_f64() * p[j * n + i].to_f64() + b[i].to_f64() * q[j * n + i].to_f64() }
+        assert (y[j].to_f64() - sum).abs() < 0.01
+    }
+    let z = std.Vec.filled(n, 0.0f32)
+    vector_mix(y, p, mut z)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for j in 0..7 { sum = sum + y[j].to_f64() * p[j * n + i].to_f64() }
+        assert (z[i].to_f64() - sum).abs() < 0.01
+    }
+}
+
+test "one LSTM step" {
+    let gates: Vec<f32> = []
+    for g in [0.5f32, -1.0f32, 2.0f32, 0.25f32] { for _ in 0..8 { gates.push(g) } }
+    let h = std.Vec.filled(8, 9.0f32)
+    let c = std.Vec.filled(8, 0.5f32)
+    vector_lstm(gates, mut h, mut c)
+    // sigmoid(0.5) tanh(2) + sigmoid(-1) / 2, then sigmoid(0.25) tanh of that
+    assert (c[7] - 0.7345388).abs() < 0.00001 && (h[7] - 0.3518293).abs() < 0.00001
+    assert vector_top([1.0f32, 3.0f32, 3.0f32]) == 1
+}

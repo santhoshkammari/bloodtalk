@@ -1,0 +1,700 @@
+namespace phonon.modules
+
+// The window: History, Settings, Engine log and About. It only reads and
+// writes files and starts or stops the engine, which is a process of its own,
+// so closing the window never stops dictation.
+
+const SIDE: i32 = 216
+const ROW: i32 = 62
+const PAGES: [str; 4] = ["History", "Settings", "Engine log", "About"]
+pub const WINDOW_CLASS: str = "phonon-blood"
+
+struct Microphone { name: str, label: str }
+
+struct App {
+    ui: Ui,
+    page: u64,
+    engine: phonon.types.EngineState,
+    /// The shortcut the running engine was started with, as shown to people.
+    shortcut: str,
+    /// Seen at the bottom until `note_until`.
+    note: str,
+    note_until: u64,
+    // History
+    all: Vec<Transcript>,
+    query: str,
+    chosen: str,
+    first: i32,
+    text_first: i32,
+    /// Waits for a second click: "delete", "clear" or "".
+    asked: str,
+    // Settings: what the page shows, and what is saved
+    set: AppSettings,
+    changed: bool,
+    listening: bool,
+    login: bool,
+    microphones: Vec<Microphone>,
+    // Engine log
+    log: Vec<str>,
+    /// Lines up from the end.
+    log_up: i32,
+}
+
+fn App.say(mut w: App, text: str) needs { std.sys.Clock } {
+    w.note = text.clone()
+    w.note_until = std.sys.Clock.now() + 6000000000
+}
+
+fn say_result(mut w: App, result: (bool, str)) needs { std.sys.Clock } {
+    let text = result.1
+    w.say("${std.text.upper(text[0..1])}${text[1..text.len()]}")
+}
+
+/// `value` moved by `steps` of `step`, kept inside the limits and free of
+/// rounding dust.
+fn stepped(value: f64, steps: i32, step: f64, low: f64, high: f64) -> f64 {
+    std.num.clamp(std.f64.round((value + steps.to_f64() * step) * 100.0) / 100.0, low, high)
+}
+
+/// The capture devices in `arecord -l`, after the system default.
+fn microphones_in(listing: str) -> Vec<Microphone> {
+    let out: Vec<Microphone> = [Microphone { name: "", label: "System default" }]
+    for line in listing.lines() {
+        if !line.starts_with("card ") { continue }
+        // card 1: PCH [HDA Intel PCH], device 0: ALC236 Analog [ALC236 Analog]
+        let halves = std.text.splitn(line, ", device ", 2)
+        if halves.len() < 2 { continue }
+        let card = std.text.splitn(halves[0].replace("card ", ""), ":", 2)
+        let device = std.text.splitn(halves[1], ":", 2)
+        if card.len() < 2 || device.len() < 2 { continue }
+        let label = std.text.trim(std.text.splitn(device[1], "[", 2)[0])
+        out.push(Microphone { name: "plughw:${card[0]},${device[0]}", label })
+    }
+    out
+}
+
+fn microphones_find() -> Vec<Microphone> needs { std.sys.Process } {
+    let cmd = std.sys.command("arecord")
+    std.sys.arg(mut cmd, "-l")
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, 2000000000)
+    let listing = try { std.text.from_utf8_lossy(std.sys.run_bytes(cmd, 65536)?.stdout) } catch { std.sys.IoError { .. } => "" }
+    microphones_in(listing)
+}
+
+/// Every key a shortcut can have, in the settings' spelling.
+fn shortcut_keys() -> Vec<str> {
+    let out: Vec<str> = [
+        "space", "tab", "return", "escape", "backspace", "delete", "insert", "home", "end", "prior", "next", "left", "right",
+        "up", "down", "menu", "pause", "print", "scroll_lock", "caps_lock", "num_lock", "comma", "period", "slash", "semicolon",
+        "apostrophe", "grave", "minus", "equal", "bracketleft", "bracketright", "backslash",
+    ]
+    for n in 1..25 { out.push("f$n") }
+    let typed = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for i in 0..typed.len() { out.push(typed[i..i + 1].clone()) }
+    out
+}
+
+/// The pressed keys as a shortcut; None while only Ctrl, Alt, … are down.
+fn shortcut_pressed(d: std.ffi.MutPtr<u8>, ev: phonon.ffi.XEvent) -> Option<str> needs { phonon.ffi.xlib } {
+    for key in shortcut_keys() {
+        let code = try { phonon.ffi.x11_keysym_to_keycode(d, hotkey_keysym(key))? } catch { std.Malformed { .. } => .None }
+        if code != .Some(ev.keycode) { continue }
+        let out = ""
+        for (name, bit) in [("ctrl+", 4u32), ("alt+", 8), ("shift+", 1), ("super+", 64)] {
+            if ev.state & bit != 0 { out.push(name) }
+        }
+        return .Some("$out$key")
+    }
+    .None
+}
+
+/// A letter, digit, Space or the like on its own could no longer be typed.
+fn shortcut_blocks_typing(shortcut: str) -> bool {
+    if shortcut.contains("+") { return false }
+    let harmless = ["insert", "menu", "pause", "print", "scroll_lock", "num_lock", "caps_lock"]
+    for name in harmless { if shortcut == name { return false } }
+    !hotkey_is_function(shortcut)
+}
+
+fn shortcut_label(shortcut: str) -> str { hotkey_label(shortcut) ?? shortcut.clone() }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "Today 14:05", "Yesterday 09:12" or "28 Dec 18:40".
+fn when_text(at: std.time.DateTime, today: std.time.Date, yesterday: std.time.Date) -> str {
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let clock = "${two(at.time.hour.to_u64())}:${two(at.time.minute.to_u64())}"
+    if at.date == today { return "Today $clock" }
+    if at.date == yesterday { return "Yesterday $clock" }
+    "${at.date.day.to_u64()} ${months[at.date.month.to_u64() - 1]} $clock"
+}
+
+fn when(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    try {
+        when_text(std.time.local(t)?, std.time.local(now)?.date, std.time.local(std.time.Timestamp { ns: now.ns - 86400000000000 })?.date)
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+fn words_text(n: u64) -> str { if n == 1 { "1 word" } else { "$n words" } }
+
+/// Open a file or folder with the desktop's own program.
+fn open_outside(path: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, path.clone())
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, 5000000000)
+    try { let _ = std.sys.run_bytes(cmd, 1024)?; (true, "opened $path") } catch { std.sys.IoError { .. } => (false, "could not open $path") }
+}
+
+/// All dictations in one text file in the home folder.
+fn export_all(all: Vec<Transcript>) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let text = ""
+    for t in all { text.push("${when(t.created)}\n${std.text.trim(t.text)}\n\n") }
+    let path = std.path.join(std.sys.Env.var("HOME") ?? "/tmp", "phonon-dictations.txt")
+    try { private_write(path, "$path.tmp", std.bytes.of_str(text))?; (true, "saved as $path") }
+    catch { std.sys.IoError { .. } => (false, "could not write $path") }
+}
+
+fn newest_name(list: Vec<Transcript>) -> str { if list.len() > 0 { list[0].name.clone() } else { "" } }
+
+/// Read everything that can change behind the window's back. True when
+/// something did.
+fn refresh(mut w: App) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let engine = engine_status()
+    let all = transcript_list(transcript_directory(), "")
+    let log: Vec<str> = []
+    if w.page == 2 { for line in engine_tail_log(700).lines() { log.push(line.clone()) } }
+    let expired = w.note.len() > 0 && std.sys.Clock.now() > w.note_until
+    if expired { w.note = "" }
+    let same_log = log.len() == w.log.len() && (log.len() == 0 || log[log.len() - 1] == w.log[log.len() - 1])
+    if !expired && engine == w.engine && all.len() == w.all.len() && newest_name(all) == newest_name(w.all) && same_log { return false }
+    if engine == .Ready && w.engine != .Ready {
+        if !w.changed { w.shortcut = shortcut_label(settings_load(.None).hotkey) }
+    }
+    w.engine = engine
+    w.all = all
+    w.log = log
+    true
+}
+
+fn start_engine(mut w: App) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    w.shortcut = shortcut_label(settings_load(.None).hotkey)
+    say_result(mut w, engine_start())
+}
+
+fn save_settings(mut w: App, restart: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let saved = try { let _ = settings_save(w.set, .None)?; true } catch { std.sys.IoError { .. } => false }
+    if !saved {
+        w.say("Could not save the settings")
+        return
+    }
+    w.changed = false
+    if !restart {
+        w.say(if w.engine == .Stopped { "Saved" } else { "Saved. The engine uses them after a restart" })
+        return
+    }
+    let stopped = engine_stop()
+    if stopped.0 { start_engine(mut w) } else { say_result(mut w, stopped) }
+}
+
+// ---------------------------------------------------------------- pages
+
+fn draw_side(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let height = w.ui.canvas.height.to_i32()
+    phonon.ffi.canvas_fill(w.ui.canvas, 0, 0, SIDE, height, PANEL)
+    phonon.ffi.canvas_fill(w.ui.canvas, SIDE - 1, 0, 1, height, LINE)
+    phonon.ffi.canvas_drop(w.ui.canvas, 36, 20, 38, BLOOD, PANEL)
+    w.ui.text(w.ui.font.brand, 62, 38, "PHONON", INK)
+    w.ui.text(w.ui.font.brand, 62, 57, "BLOOD", BLOOD_BRIGHT)
+    for i in 0..4 {
+        let y = 88 + i.to_i32() * 42
+        let over = w.ui.over(12, y, SIDE - 24, 36)
+        if w.page == i || over {
+            phonon.ffi.canvas_round(w.ui.canvas, 12, y, SIDE - 24, 36, 7, if w.page == i { RAISED } else { 0xff1c1919 }, PANEL)
+        }
+        if w.page == i { phonon.ffi.canvas_fill(w.ui.canvas, 12, y + 9, 3, 18, BLOOD) }
+        w.ui.text(w.ui.font.body, 28, y + 23, PAGES[i], if w.page == i { INK } else { MUTED })
+        if over && w.ui.click { go(mut w, i) }
+    }
+    // the engine
+    let y = height - 126
+    phonon.ffi.canvas_round(w.ui.canvas, 12, y, SIDE - 24, 114, 9, RAISED, PANEL)
+    let (color, label, hint) = match w.engine {
+        .Ready => (CALM, "Ready", "Hold ${w.shortcut}"),
+        .Starting => (0xffffc14du32, "Starting…", "Loading the model"),
+        .Failed => (BLOOD_BRIGHT, "Failed", "See the engine log"),
+        .Stopped => (MUTED, "Stopped", "Dictation is off"),
+    }
+    phonon.ffi.canvas_round(w.ui.canvas, 26, y + 17, 10, 10, 5, color, RAISED)
+    w.ui.text(w.ui.font.bold, 44, y + 27, label, INK)
+    w.ui.text(w.ui.font.small, 26, y + 50, w.ui.fit(w.ui.font.small, hint, SIDE - 52), MUTED)
+    let running = w.engine == .Ready || w.engine == .Starting
+    if w.ui.button(26, y + 68, SIDE - 52, if running { "Stop" } else { "Start" }, if running { .On } else { .Main }, RAISED) {
+        w.ui.click = false
+        if running { say_result(mut w, engine_stop()) } else { start_engine(mut w) }
+    }
+}
+
+fn go(mut w: App, page: u64) {
+    w.page = page
+    w.ui.click = false
+    w.listening = false
+    w.asked = ""
+    w.log_up = 0
+}
+
+fn shown_transcripts(w: App) -> Vec<u64> {
+    let needle = std.text.lower(std.text.trim(w.query))
+    let out: Vec<u64> = []
+    for i in 0..w.all.len() {
+        if needle.len() == 0 || std.text.lower(w.all[i].text).contains(needle) { out.push(i) }
+    }
+    out
+}
+
+fn history_rows(w: App) -> i32 { std.num.max((w.ui.canvas.height.to_i32() - 186) / ROW, 1) }
+
+fn draw_history(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (width, height) = (w.ui.canvas.width.to_i32(), w.ui.canvas.height.to_i32())
+    let left = SIDE + 24
+    let list = std.num.clamp((width - SIDE) * 2 / 5, 270, 380)
+    // top right buttons
+    let asked = w.asked == "clear"
+    let label = if asked { "Really clear?" } else { "Clear" }
+    let at = width - 24 - w.ui.button_width(label)
+    if w.all.len() > 0 {
+        if w.ui.button(at, 22, w.ui.button_width(label), label, if asked { .Main } else { .Quiet }, BACK) {
+            w.ui.click = false
+            w.asked = if asked { "" } else { "clear" }
+            if asked {
+                let n = transcript_clear(transcript_directory())
+                w.say("Deleted ${if n == 1 { "1 file" } else { "$n files" }}")
+                w.all = []
+                w.chosen = ""
+            }
+        }
+        let export = w.ui.button_width("Export all")
+        if w.ui.button(at - 10 - export, 22, export, "Export all", .Quiet, BACK) { say_result(mut w, export_all(w.all)) }
+    }
+    // search
+    phonon.ffi.canvas_round(w.ui.canvas, left, 76, list, 34, 7, PANEL, BACK)
+    if w.query.len() == 0 {
+        w.ui.text(w.ui.font.body, left + 12, 98, "Type to search", MUTED)
+    } else {
+        w.ui.text(w.ui.font.body, left + 12, 98, w.ui.fit(w.ui.font.body, w.query, list - 30), INK)
+        phonon.ffi.canvas_fill(w.ui.canvas, left + 14 + w.ui.width(w.ui.font.body, w.query), 85, 2, 16, BLOOD_BRIGHT)
+    }
+    let shown = shown_transcripts(w)
+    if shown.len() == 0 {
+        let text = if w.query.len() > 0 { "Nothing found" } else { "No dictations yet" }
+        w.ui.text(w.ui.font.bold, left, 146, text, INK)
+        if w.query.len() == 0 { w.ui.text(w.ui.font.body, left, 170, "Hold ${w.shortcut}, speak, let go.", MUTED) }
+        return
+    }
+    let rows = history_rows(w)
+    w.first = std.num.clamp(w.first, 0, std.num.max(shown.len().to_i32() - rows, 0))
+    let current = shown[0]
+    for i in shown { if w.all[i].name == w.chosen { current = i } }
+    for row in 0..std.num.min(rows, shown.len().to_i32() - w.first) {
+        let i = shown[(w.first + row).to_u64()]
+        let y = 122 + row * ROW
+        let over = w.ui.over(left, y, list, ROW - 6)
+        let back = if i == current { RAISED } else if over { PANEL } else { BACK }
+        phonon.ffi.canvas_round(w.ui.canvas, left, y, list, ROW - 6, 7, back, BACK)
+        if i == current { phonon.ffi.canvas_fill(w.ui.canvas, left, y + 12, 3, ROW - 30, BLOOD) }
+        let t = w.all[i]
+        w.ui.text(w.ui.font.small, left + 14, y + 21, "${when(t.created)}  ·  ${words_text(t.words())}", MUTED)
+        w.ui.text(w.ui.font.body, left + 14, y + 42, w.ui.fit(w.ui.font.body, std.text.join(std.text.split_whitespace(t.text), " "), list - 28), INK)
+        if over && w.ui.click {
+            w.chosen = t.name.clone()
+            w.text_first = 0
+            w.asked = ""
+        }
+    }
+    // the chosen one
+    let x = left + list + 20
+    let wide = width - x - 24
+    let bottom = height - 52
+    phonon.ffi.canvas_round(w.ui.canvas, x, 76, wide, bottom - 76, 9, PANEL, BACK)
+    let (name, text, created) = (w.all[current].name.clone(), w.all[current].text.clone(), w.all[current].created)
+    w.ui.text(w.ui.font.bold, x + 18, 104, when(created), INK)
+    let lines = w.ui.wrap(w.ui.font.body, text, wide - 36)
+    let fit = std.num.max((bottom - 76 - 104) / 22, 1)
+    w.text_first = std.num.clamp(w.text_first, 0, std.num.max(lines.len().to_i32() - fit, 0))
+    for row in 0..std.num.min(fit, lines.len().to_i32() - w.text_first) {
+        w.ui.text(w.ui.font.body, x + 18, 136 + row * 22, lines[(w.text_first + row).to_u64()], INK)
+    }
+    if w.ui.button(x + 18, bottom - 46, w.ui.button_width("Copy"), "Copy", .Main, PANEL) {
+        let copied = clip(text)
+        w.say(if copied { "Copied" } else { "Could not copy: is xclip installed?" })
+    }
+    let asked = w.asked == "delete"
+    let label = if asked { "Really delete?" } else { "Delete" }
+    if w.ui.button(x + 28 + w.ui.button_width("Copy"), bottom - 46, w.ui.button_width(label), label, .Quiet, PANEL) {
+        w.asked = if asked { "" } else { "delete" }
+        if asked {
+            let gone = try { transcript_delete(transcript_directory(), name)?; true } catch { std.sys.IoError { .. } => false }
+            w.say(if gone { "Deleted" } else { "Could not delete it" })
+            w.all = transcript_list(transcript_directory(), "")
+        }
+    }
+}
+
+fn clip(text: str) -> bool needs { std.sys.Process } { phonon.ffi.clipboard.clip_write(std.bytes.of_str(text), "UTF8_STRING") }
+
+fn draw_settings(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (width, height) = (w.ui.canvas.width.to_i32(), w.ui.canvas.height.to_i32())
+    let left = SIDE + 24
+    let right = width - 42
+    let rows = [
+        ("Shortcut", "Hold it to talk, or tap it to talk hands-free"),
+        ("Tap length", "A shorter press than this starts hands-free"),
+        ("Pause between sentences", "The text is final after this much silence"),
+        ("Short pause", "Work starts early here, so you wait less at the end"),
+        ("Put the text in by", "Pasting is instant; typing works where paste does not"),
+        ("Status pill", "The small Listening sign at the top of the screen"),
+        ("Microphone", "Where the sound comes from"),
+        ("Start at login", "Dictation is ready as soon as you log in"),
+    ]
+    let step = std.num.clamp((height - 76 - 104) / 8, 48, 60)
+    phonon.ffi.canvas_round(w.ui.canvas, left, 76, width - left - 24, 8 * step + 8, 9, PANEL, BACK)
+    for i in 0..8 {
+        let y = 80 + i.to_i32() * step
+        if i > 0 { phonon.ffi.canvas_fill(w.ui.canvas, left + 18, y, width - left - 60, 1, LINE) }
+        w.ui.text(w.ui.font.body, left + 18, y + step / 2 - 3, rows[i].0, INK)
+        w.ui.text(w.ui.font.small, left + 18, y + step / 2 + 14, rows[i].1, MUTED)
+    }
+    let at: Vec<i32> = []
+    for i in 0i32..8 { at.push(80 + i * step + (step - 32) / 2) }
+    // shortcut
+    let keys = if w.listening { "Press the keys…" } else { shortcut_label(w.set.hotkey) }
+    let wide = std.num.max(w.ui.button_width(keys), 130)
+    if w.ui.button(right - wide, at[0], wide, keys, if w.listening { .Main } else { .Quiet }, PANEL) { w.listening = !w.listening }
+    if w.set.hotkey != HOTKEY_DEFAULT && !w.listening {
+        let reset = w.ui.button_width("Reset")
+        if w.ui.button(right - wide - 8 - reset, at[0], reset, "Reset", .Quiet, PANEL) {
+            w.set.hotkey = HOTKEY_DEFAULT
+            w.changed = true
+        }
+    }
+    // times
+    let tap = w.ui.stepper(right, at[1], 160, "${std.text.fmt_f64_fixed(w.set.tap_sec, 2)} s", "−", "+", PANEL)
+    if tap != 0 { w.set.tap_sec = stepped(w.set.tap_sec, tap, 0.05, 0.1, 2.0) }
+    let pause = w.ui.stepper(right, at[2], 160, "${std.text.fmt_f64_fixed(w.set.pause_sec, 1)} s", "−", "+", PANEL)
+    if pause != 0 { w.set.pause_sec = stepped(w.set.pause_sec, pause, 0.1, 0.1, 5.0) }
+    let fine = w.ui.stepper(right, at[3], 160, "${std.text.fmt_f64_fixed(w.set.fine_pause_sec, 2)} s", "−", "+", PANEL)
+    if fine != 0 { w.set.fine_pause_sec = stepped(w.set.fine_pause_sec, fine, 0.05, 0.1, 5.0) }
+    // paste or type
+    let paste = w.set.insert == "paste"
+    if w.ui.button(right - 160, at[4], 78, "Paste", if paste { .On } else { .Quiet }, PANEL) && !paste {
+        w.set.insert = "paste"
+        w.changed = true
+    }
+    if w.ui.button(right - 78, at[4], 78, "Type", if paste { .Quiet } else { .On }, PANEL) && paste {
+        w.set.insert = "type"
+        w.changed = true
+    }
+    if w.ui.toggle(right - 44, at[5], w.set.hud, PANEL) {
+        w.set.hud = !w.set.hud
+        w.changed = true
+    }
+    // microphone
+    let device = w.set.device ?? ""
+    let n = w.microphones.len().to_i32()
+    let current: i32 = 0
+    let label = device.clone()
+    for i in 0..n {
+        if w.microphones[i.to_u64()].name == device {
+            current = i
+            label = w.microphones[i.to_u64()].label.clone()
+        }
+    }
+    let turn = w.ui.stepper(right, at[6], 240, label, "‹", "›", PANEL)
+    if turn != 0 && n > 1 {
+        let name = w.microphones[((current + turn + n) % n).to_u64()].name.clone()
+        w.set.device = if name.len() == 0 { .None } else { .Some(name) }
+        w.changed = true
+    }
+    if tap != 0 || pause != 0 || fine != 0 { w.changed = true }
+    if w.ui.toggle(right - 44, at[7], w.login, PANEL) {
+        w.login = if autostart_set(!w.login) { !w.login } else { w.login }
+        w.say(if w.login { "Starts at login" } else { "Does not start at login" })
+    }
+    // save
+    let y = 76 + 8 * step + 20
+    let both = w.ui.button_width("Save and restart engine")
+    if w.ui.button(left, y, both, "Save and restart engine", if w.changed { .Main } else { .Quiet }, BACK) {
+        w.ui.click = false
+        save_settings(mut w, true)
+    }
+    if w.ui.button(left + both + 10, y, w.ui.button_width("Save"), "Save", .Quiet, BACK) { save_settings(mut w, false) }
+    let hint_at = left + both + 24 + w.ui.button_width("Save")
+    if shortcut_blocks_typing(w.set.hotkey) {
+        w.ui.text(w.ui.font.small, hint_at, y + 20, "This key alone can no longer be typed. Add Ctrl or Alt.", BLOOD_BRIGHT)
+    } else if w.changed { w.ui.text(w.ui.font.small, hint_at, y + 20, "Not saved yet", MUTED) }
+}
+
+fn draw_log(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (width, height) = (w.ui.canvas.width.to_i32(), w.ui.canvas.height.to_i32())
+    let left = SIDE + 24
+    let wide = width - left - 24
+    let copy = w.ui.button_width("Copy")
+    let open = w.ui.button_width("Open file")
+    if w.ui.button(width - 24 - copy, 22, copy, "Copy", .Quiet, BACK) {
+        let copied = clip(std.text.join(w.log, "\n"))
+        w.say(if copied { "Copied" } else { "Could not copy: is xclip installed?" })
+    }
+    if w.ui.button(width - 34 - copy - open, 22, open, "Open file", .Quiet, BACK) { say_result(mut w, open_outside(engine_log_path())) }
+    phonon.ffi.canvas_round(w.ui.canvas, left, 76, wide, height - 128, 9, PANEL, BACK)
+    let lines: Vec<(str, bool)> = []
+    for line in w.log {
+        let bad = line.starts_with("cannot ")
+        for part in w.ui.wrap(w.ui.font.mono, line, wide - 36) { lines.push((part.clone(), bad)) }
+    }
+    if lines.len() == 0 { w.ui.text(w.ui.font.body, left + 18, 108, "The log is empty: the engine has not run yet.", MUTED) }
+    let fit = (height - 128 - 28) / 18
+    w.log_up = std.num.clamp(w.log_up, 0, std.num.max(lines.len().to_i32() - fit, 0))
+    let from = std.num.max(lines.len().to_i32() - fit - w.log_up, 0)
+    for row in 0..std.num.min(fit, lines.len().to_i32() - from) {
+        let line = lines[(from + row).to_u64()].clone()
+        w.ui.text(w.ui.font.mono, left + 18, 102 + row * 18, line.0, if line.1 { BLOOD_BRIGHT } else { INK })
+    }
+}
+
+fn draw_about(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (width, height) = (w.ui.canvas.width.to_i32(), w.ui.canvas.height.to_i32())
+    let left = SIDE + 24
+    let wide = width - left - 24
+    phonon.ffi.canvas_round(w.ui.canvas, left, 76, wide, height - 128, 9, PANEL, BACK)
+    phonon.ffi.canvas_drop(w.ui.canvas, left + 48, 98, 66, BLOOD, PANEL)
+    w.ui.text(w.ui.font.title, left + 96, 128, "Speak. It types.", INK)
+    w.ui.text(w.ui.font.body, left + 96, 152, "Dictation in pure Blood. Everything runs on this computer.", MUTED)
+    let keys = [
+        ("Hold ${w.shortcut}", "Speak, then let go. The text lands at your cursor."),
+        ("Tap ${w.shortcut}", "Hands-free: tap again when you are done."),
+        ("Ctrl+Alt+V", "Puts the latest dictation in once more."),
+    ]
+    let y = 206
+    for (key, what) in keys {
+        phonon.ffi.canvas_round(w.ui.canvas, left + 18, y, 190, 32, 7, RAISED, PANEL)
+        w.ui.text(w.ui.font.mono, left + 32, y + 21, w.ui.fit(w.ui.font.mono, key, 164), INK)
+        w.ui.text(w.ui.font.body, left + 226, y + 21, w.ui.fit(w.ui.font.body, what, wide - 244), INK)
+        y += 42
+    }
+    let facts = [
+        "No sound or text ever leaves this computer. The sound is deleted once it is text.",
+        "Dictations are kept for ${TRANSCRIPT_RETENTION_DAYS} days, readable only by you.",
+        "Speech model: Phonon 2.5 English by Fermion Research.",
+    ]
+    y += 16
+    for fact in facts {
+        for line in w.ui.wrap(w.ui.font.body, fact, wide - 36) {
+            w.ui.text(w.ui.font.body, left + 18, y + 14, line, MUTED)
+            y += 24
+        }
+    }
+    if w.ui.button(left + 18, y + 14, w.ui.button_width("Open dictations folder"), "Open dictations folder", .Quiet, PANEL) {
+        say_result(mut w, open_outside(transcript_directory()))
+    }
+}
+
+/// Draw everything once and act on the click, if there was one.
+fn draw_once(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (width, height) = (w.ui.canvas.width.to_i32(), w.ui.canvas.height.to_i32())
+    phonon.ffi.canvas_fill(w.ui.canvas, 0, 0, width, height, BACK)
+    w.ui.text(w.ui.font.title, SIDE + 24, 46, PAGES[w.page], INK)
+    match w.page {
+        0 => draw_history(mut w),
+        1 => draw_settings(mut w),
+        2 => draw_log(mut w),
+        _ => draw_about(mut w),
+    }
+    let note = if w.note.len() > 0 { w.note.clone() } else { "${w.shortcut} to dictate   ·   Ctrl+Alt+V pastes the latest again" }
+    w.ui.text(w.ui.font.small, SIDE + 24, height - 20, w.ui.fit(w.ui.font.small, note, width - SIDE - 48), if w.note.len() > 0 { INK } else { MUTED })
+    draw_side(mut w)
+}
+
+/// A click changes what is on the page, so it is drawn a second time.
+fn draw(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if w.ui.click {
+        draw_once(mut w)
+        w.ui.click = false
+        let _ = refresh(mut w)
+    }
+    draw_once(mut w)
+    phonon.ffi.canvas_present(w.ui.canvas)
+}
+
+// ---------------------------------------------------------------- events
+
+fn scroll(mut w: App, by: i32) {
+    if w.page == 2 { w.log_up -= by * 3 }
+    let list = std.num.clamp((w.ui.canvas.width.to_i32() - SIDE) * 2 / 5, 270, 380)
+    if w.page == 0 { if w.ui.x < SIDE + 34 + list { w.first += by } else { w.text_first += by * 2 } }
+}
+
+/// Up and Down in the history.
+fn choose_next(mut w: App, by: i32) {
+    let shown = shown_transcripts(w)
+    if shown.len() == 0 { return }
+    let at: i32 = 0
+    for i in 0..shown.len() { if w.all[shown[i]].name == w.chosen { at = i.to_i32() } }
+    at = std.num.clamp(at + by, 0, shown.len().to_i32() - 1)
+    w.chosen = w.all[shown[at.to_u64()]].name.clone()
+    w.text_first = 0
+    w.first = std.num.clamp(w.first, at - history_rows(w) + 1, at)
+}
+
+fn key_pressed(mut w: App, ev: phonon.ffi.XEvent) needs { phonon.ffi.xlib, phonon.ffi.xwindow } {
+    if w.listening {
+        if shortcut_pressed(w.ui.canvas.d, ev) is .Some(keys) {
+            w.listening = false
+            // Esc alone leaves the shortcut as it was
+            if keys != "escape" && keys != w.set.hotkey {
+                w.changed = true
+                w.set.hotkey = keys
+            }
+        }
+        return
+    }
+    let (keysym, text) = phonon.ffi.event_key(ev)
+    if ev.state & 4 != 0 {
+        if keysym >= 0x31 && keysym <= 0x34 { go(mut w, keysym - 0x31) }
+        if keysym == 0x66 { go(mut w, 0) }
+        return
+    }
+    if w.page != 0 { return }
+    match keysym {
+        0xff08 => if w.query.len() > 0 { w.query = w.query[0..std.text.char_start_before(w.query, w.query.len())].clone() },
+        0xff1b => {
+            w.query = ""
+            w.asked = ""
+        }
+        0xff52 => choose_next(mut w, -1),
+        0xff54 => choose_next(mut w, 1),
+        _ => if text.len() > 0 && ev.state & 8 == 0 { w.query.push(text) },
+    }
+}
+
+/// Open the window and stay until it is closed. A stopped engine is started:
+/// whoever opens the app wants to dictate.
+pub fn window_run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+            phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib, phonon.ffi.xwindow } {
+    let .Some(d) = phonon.ffi.x11_connect() else {
+        std.sys.Stdio.eprintln("cannot open the screen: is DISPLAY set?")
+        return 1
+    }
+    let m = phonon.ffi.monitor_at_pointer(d)
+    let width = std.num.clamp(m.width.to_i32() - 120, 900, 1040)
+    let height = std.num.clamp(m.height.to_i32() - 130, 600, 700)
+    let x = m.x.to_i32() + (m.width.to_i32() - width) / 2
+    let y = m.y.to_i32() + (m.height.to_i32() - height) / 2
+    // keys, buttons, pointer, exposure, size
+    let canvas = phonon.ffi.canvas_open(d, x, y, width.to_u32(), height.to_u32(), false, 0x28045)
+    phonon.ffi.window_setup(canvas, WINDOW_CLASS, "Phonon Blood", 900, 600)
+    let set = settings_load(.None)
+    let w = App {
+        ui: Ui { canvas: canvas, font: fonts_open(d), x: -1, y: -1, click: false },
+        page: 0, engine: .Stopped, shortcut: shortcut_label(set.hotkey), note: "", note_until: 0,
+        all: [], query: "", chosen: "", first: 0, text_first: 0, asked: "",
+        set: set, changed: false, listening: false, login: autostart_enabled(), microphones: microphones_find(),
+        log: [], log_up: 0,
+    }
+    if engine_running_pid().is_none() { start_engine(mut w) }
+    let _ = refresh(mut w)
+    draw(mut w)
+    phonon.ffi.canvas_show(w.ui.canvas)
+    let open = true
+    while open {
+        // look for news once a second, and quickly while the engine starts
+        let wait: i32 = if w.engine == .Starting { 100 } else { 1000 }
+        let next = phonon.ffi.x11_next_event(d, wait)
+        if next.is_none() {
+            if refresh(mut w) { draw(mut w) }
+            continue
+        }
+        let redraw = false
+        while next is .Some(ev) {
+            match ev.type {
+                2 => {
+                    key_pressed(mut w, ev)
+                    redraw = true
+                }
+                4 => {
+                    w.ui.x = ev.x
+                    w.ui.y = ev.y
+                    match ev.keycode {
+                        1 => {
+                            w.ui.click = true
+                            draw(mut w)
+                        }
+                        4 => scroll(mut w, -1),
+                        5 => scroll(mut w, 1),
+                        _ => (),
+                    }
+                    redraw = true
+                }
+                6 => {
+                    w.ui.x = ev.x
+                    w.ui.y = ev.y
+                    redraw = true
+                }
+                12 => redraw = true,
+                22 => {
+                    let (new_width, new_height) = phonon.ffi.event_size(ev)
+                    phonon.ffi.canvas_resize(mut w.ui.canvas, new_width, new_height)
+                    redraw = true
+                }
+                33 => open = false,
+                _ => (),
+            }
+            next = phonon.ffi.x11_next_event(d, 0)
+        }
+        if redraw && open {
+            let _ = refresh(mut w)
+            draw(mut w)
+        }
+    }
+    phonon.ffi.x11_close(d)
+    0
+}
+
+// ---------------------------------------------------------------- tests
+
+test "microphones come from arecord's list" {
+    let list = microphones_in("**** List of CAPTURE Hardware Devices ****\ncard 1: PCH [HDA Intel PCH], device 0: ALC236 Analog [ALC236 Analog]\n  Subdevices: 1/1\ncard 2: Mic [USB, Mic], device 3: USB Audio [USB Audio]\n")
+    assert list.len() == 3
+    assert list[0].name == ""
+    assert list[1].name == "plughw:1,0"
+    assert list[1].label == "ALC236 Analog"
+    assert list[2].name == "plughw:2,3"
+}
+
+test "times step without rounding dust and stop at their limits" {
+    assert stepped(0.3, 1, 0.1, 0.1, 5.0) == 0.4
+    assert stepped(0.1, -1, 0.05, 0.1, 5.0) == 0.1
+    assert stepped(5.0, 1, 0.1, 0.1, 5.0) == 5.0
+}
+
+test "only a bare typing key gets the warning, and every key is a valid shortcut" {
+    assert shortcut_blocks_typing("space")
+    assert shortcut_blocks_typing("a")
+    assert !shortcut_blocks_typing("f9")
+    assert !shortcut_blocks_typing("pause")
+    assert !shortcut_blocks_typing("ctrl+space")
+    for key in shortcut_keys() { assert (hotkey_normalise(key) ?? "") == key }
+}
+
+fn afternoon(day: i64) -> std.time.DateTime {
+    std.time.utc(std.time.Timestamp { ns: (day * 86400 + 14 * 3600 + 5 * 60) * 1000000000 })
+}
+
+test "times are written the way people say them" {
+    assert when_text(afternoon(3), afternoon(3).date, afternoon(2).date) == "Today 14:05"
+    assert when_text(afternoon(2), afternoon(3).date, afternoon(2).date) == "Yesterday 14:05"
+    assert when_text(afternoon(0), afternoon(3).date, afternoon(2).date) == "1 Jan 14:05"
+}

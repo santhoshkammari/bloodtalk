@@ -1,0 +1,183 @@
+namespace phonon.modules
+
+// Speech to text with Phonon-2.5, all in Blood: spectrogram, encoder, word
+// decoder. Follows engine_phonon2_cpu.py and segment.py of the Python package.
+
+const RATE: u64 = 16000
+/// Audio up to this long is decoded in one go; longer audio is cut at pauses.
+const SINGLE: u64 = 35 * RATE
+const BLOCK: u64 = 800
+/// One encoder frame, 80 ms. No word fits in less.
+const FRAME: u64 = 1280
+
+/// A loaded model.
+pub struct Speech {
+    priv encoder: Encoder,
+    priv decoder: TokenDecoder,
+    priv vocab: Vec<str>,
+    priv mel: MelPlan,
+}
+
+/// Load the folder that holds `model.fermion` and `config.json`.
+pub fn speech_open(dir: str) -> Speech needs { std.sys.Fs, std.tasks.Tasks } fails { ModelError, std.sys.IoError } {
+    let vocab = vocab_parse(std.sys.Fs.read(std.path.join(dir, "config.json"))?)?
+    if vocab.len() != BLANK { fail ModelError.BadModel { why: "unexpected vocabulary size" } }
+    let m = model_file_open(std.path.join(dir, "model.fermion"))?
+    Speech { encoder: encoder_open(m)?, decoder: decoder_open(m)?, vocab: vocab, mel: mel_plan() }
+}
+
+fn vocab_parse(data: Vec<u8>) -> Vec<str> fails { ModelError } {
+    try {
+        let doc = std.json.Cursor.new(data)
+        let list = if doc.get_field("vocabulary")? is .Some(v) { v } else { doc.field("joint")?.field("vocabulary")? }
+        let out: Vec<str> = []
+        while std.json.Cursor.next_elem(mut list)? is .Some(e) { out.push(e.as_str()?.replace("▁", " ")) }
+        out
+    } catch {
+        std.json.Bad { .. } => fail ModelError.BadModel { why: "config.json has no vocabulary" },
+    }
+}
+
+/// Text and timed words for 16 kHz mono audio of any length.
+pub fn speech_decode(s: Speech, audio: [f32]) -> phonon.types.DecodeResult needs { std.tasks.Tasks } {
+    let texts: Vec<str> = []
+    let words: Vec<phonon.types.WordTiming> = []
+    let start: u64 = 0
+    for end in decode_windows(audio) {
+        let part = audio[start..end]
+        if part.len() >= FRAME && !decode_silent(part) {
+            let tokens = decoder_run(s.decoder, encoder_run(s.encoder, log_mel(s.mel, part)))
+            let text = tokens_text(s.vocab, tokens)
+            if !text.is_empty() { texts.push(text) }
+            tokens_words(s.vocab, tokens, start, part.len(), mut words)
+        }
+        start = end
+    }
+    phonon.types.DecodeResult { text: std.text.join(texts, " "), words: words }
+}
+
+fn decode_silent(audio: [f32]) -> bool {
+    for x in audio { if x >= 0.0001 || x <= -0.0001 { return false } }
+    true
+}
+
+/// Where each window ends. Audio over 35 s is cut 25 to 35 s after the last cut,
+/// in the middle of the longest quiet stretch, or at 30 s if there is none.
+fn decode_windows(audio: [f32]) -> Vec<u64> {
+    let n = audio.len()
+    let ends: Vec<u64> = []
+    if n > SINGLE {
+        let rms: Vec<f64> = []
+        for b in 0..(n + BLOCK - 1) / BLOCK {
+            let sum: f64 = 0.0
+            for x in audio[b * BLOCK..std.num.min(n, (b + 1) * BLOCK)] { sum = sum + x.to_f64() * x.to_f64() }
+            rms.push((sum / BLOCK.to_f64()).sqrt())
+        }
+        let start: u64 = 0
+        while n - start > SINGLE {
+            let lo = start + 25 * RATE
+            let hi = start + SINGLE
+            let target = start + 30 * RATE
+            let from = (lo + BLOCK - 1) / BLOCK
+            let to = hi / BLOCK
+            let peak: f64 = 0.0
+            for b in start / BLOCK..to { peak = std.f64.max(peak, rms[b]) }
+            let gate = std.f64.max(0.004, 0.18 * peak)
+            let cut = target
+            let best: u64 = 0
+            let best_off: u64 = 0
+            let i = from
+            while i < to {
+                if rms[i] > gate { i = i + 1; continue }
+                let j = i
+                while j < to && rms[j] <= gate { j = j + 1 }
+                let mid = (i + j) * BLOCK / 2
+                let off = if mid > target { mid - target } else { target - mid }
+                if j - i > best || (j - i == best && off < best_off) {
+                    best = j - i
+                    best_off = off
+                    cut = mid
+                }
+                i = j
+            }
+            start = std.num.clamp(cut, lo, hi)
+            ends.push(start)
+        }
+    }
+    ends.push(n)
+    ends
+}
+
+fn piece_special(p: str) -> bool {
+    (p.starts_with("<|") && p.ends_with("|>")) || p == "<unk>" || p == "<pad>"
+}
+
+fn tokens_text(vocab: [str], tokens: [Token]) -> str {
+    let out = ""
+    for t in tokens {
+        if t.id < vocab.len() && !piece_special(vocab[t.id]) { out.push(vocab[t.id]) }
+    }
+    out.trim()
+}
+
+/// True when a piece has no letter or digit, so it belongs to the word before it.
+fn piece_punctuation(p: str) -> bool {
+    for c in p.chars() {
+        let digit = c >= 48 && c <= 57
+        let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let beyond = c >= 0xC0 && c != 0xD7 && c != 0xF7 && !(c >= 0x2000 && c < 0x2C00) && !(c >= 0x3000 && c < 0x3040)
+        if digit || letter || beyond { return false }
+    }
+    true
+}
+
+/// One frame is 80 ms. `start` and `len` are the window's place in samples.
+fn tokens_words(vocab: [str], tokens: [Token], start: u64, len: u64, mut words: Vec<phonon.types.WordTiming>) {
+    let offset = (start + 8) / 16
+    let limit = (len + 8) / 16
+    let text = ""
+    let from: u64 = 0
+    let to: u64 = 0
+    for t in tokens {
+        if t.id >= vocab.len() || piece_special(vocab[t.id]) { continue }
+        let p = vocab[t.id].clone()
+        let bare = p.trim()
+        if p.starts_with(" ") && !text.is_empty() && (bare.is_empty() || !piece_punctuation(bare)) {
+            word_push(text, from + offset, to + offset, mut words)
+            text = ""
+        }
+        if text.is_empty() { from = t.frame * 80 }
+        text.push(p)
+        to = std.num.max(from, std.num.min((t.frame + t.frames) * 80, limit))
+    }
+    word_push(text, from + offset, to + offset, mut words)
+}
+
+fn word_push(text: str, start: u64, end: u64, mut words: Vec<phonon.types.WordTiming>) {
+    let word = text.trim()
+    if !word.is_empty() { words.push(phonon.types.WordTiming { word: word, start_ms: start, end_ms: end }) }
+}
+
+test "pieces join into timed words" {
+    let vocab: Vec<str> = [" trans", "cri", "be", " it", ".", "<unk>", " 3", " ,"]
+    let tokens: Vec<Token> = []
+    for t in [(0u64, 1u64, 2u64), (1u64, 3u64, 1u64), (2u64, 4u64, 1u64), (5u64, 5u64, 1u64), (3u64, 6u64, 1u64), (4u64, 7u64, 4u64)] {
+        tokens.push(Token { id: t.0, frame: t.1, frames: t.2 })
+    }
+    assert tokens_text(vocab, tokens) == "transcribe it."
+    let words: Vec<phonon.types.WordTiming> = []
+    tokens_words(vocab, tokens, 16000, 12800, mut words)
+    assert words.len() == 2
+    assert words[0].word == "transcribe" && words[0].start_ms == 1080 && words[0].end_ms == 1400
+    // The last piece would run to 880 ms, past the 800 ms window.
+    assert words[1].word == "it." && words[1].end_ms == 1800
+}
+
+test "long audio is cut in the middle of its pause" {
+    let audio = Vec.filled<f32>(40 * RATE, 0.3)
+    assert decode_windows(audio[0..35 * RATE]).len() == 1
+    let steady = decode_windows(audio)
+    assert steady.len() == 2 && steady[0] == 30 * RATE
+    for i in 27 * RATE..28 * RATE { audio[i] = 0.0 }
+    assert decode_windows(audio)[0] == 27 * RATE + RATE / 2
+}

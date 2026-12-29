@@ -1,0 +1,126 @@
+namespace phonon.modules
+
+// The Parakeet word decoder: picks word pieces from the encoder's output. A
+// small two-layer LSTM remembers the pieces so far; at each frame the `head`
+// scores every piece, "nothing here" (BLANK), and how many frames to move on.
+
+const JOINT: u64 = 640
+const BLANK: u64 = 8192
+/// Scores after the pieces: move on by 0 to 4 frames.
+const JUMPS: u64 = 5
+/// Pieces taken from one frame before moving on regardless.
+const MOST_PER_FRAME: u64 = 10
+
+pub struct Token {
+    pub id: u64,
+    pub frame: u64,
+    pub frames: u64,
+}
+
+/// Input, forget, new value and output rows, one block after the other.
+struct Lstm {
+    x: Matrix,
+    h: Matrix,
+    b: Vec<f32>,
+}
+
+pub struct TokenDecoder {
+    priv from_encoder: Matrix,
+    priv from_encoder_b: Vec<f32>,
+    priv pieces: Int6,
+    priv lstm: Vec<Lstm>,
+    priv out: Matrix,
+    priv out_b: Vec<f32>,
+    priv head: Matrix,
+    priv head_b: Vec<f32>,
+}
+
+fn decoder_matrix(m: ModelFile, name: str, rows: u64, cols: u64) -> Matrix needs { std.sys.Fs } fails { ModelError } {
+    let w = model_int6(m, name)?
+    if w.scale.len() != rows || w.q.len() != rows * cols { fail ModelError.BadModel { why: "$name has the wrong size" } }
+    matrix_plain(w, rows, cols)
+}
+
+pub fn decoder_open(m: ModelFile) -> TokenDecoder needs { std.sys.Fs } fails { ModelError } {
+    let lstm: Vec<Lstm> = []
+    for l in 0..2 {
+        let b = model_f32(m, "decoder.lstm.bias_ih_l$l")?
+        vector_add(mut b, model_f32(m, "decoder.lstm.bias_hh_l$l")?, 1.0)
+        lstm.push(Lstm {
+            x: decoder_matrix(m, "decoder.lstm.weight_ih_l$l", 4 * JOINT, JOINT)?,
+            h: decoder_matrix(m, "decoder.lstm.weight_hh_l$l", 4 * JOINT, JOINT)?,
+            b: b,
+        })
+    }
+    TokenDecoder {
+        from_encoder: decoder_matrix(m, "encoder_projector.weight", JOINT, HIDDEN)?,
+        from_encoder_b: model_f32(m, "encoder_projector.bias")?,
+        pieces: model_int6(m, "decoder.embedding.weight")?,
+        lstm: lstm,
+        out: decoder_matrix(m, "decoder.decoder_projector.weight", JOINT, JOINT)?,
+        out_b: model_f32(m, "decoder.decoder_projector.bias")?,
+        head: decoder_matrix(m, "joint.head.weight", BLANK + 1 + JUMPS, JOINT)?,
+        head_b: model_f32(m, "joint.head.bias")?,
+    }
+}
+
+/// The LSTM's memory, two layers, and what it adds to every frame's scores.
+struct Memory {
+    h: Vec<f32>,
+    c: Vec<f32>,
+    says: Vec<f32>,
+}
+
+/// Memory after piece `id`.
+fn decoder_step(d: TokenDecoder, id: u64, mut s: Memory) needs { std.tasks.Tasks } {
+    let k = d.pieces.scale[id].to_f32()
+    let x: Vec<f32> = Vec.with_capacity<f32>(JOINT)
+    for q in d.pieces.q.view_of()[id * JOINT..(id + 1) * JOINT] { x.push(q.to_f32() * k) }
+    let gates = std.Vec.filled(4 * JOINT, 0.0f32)
+    let more = std.Vec.filled(4 * JOINT, 0.0f32)
+    for l in 0..2 {
+        let part = d.lstm.view_of()[l..l + 1]
+        let at = l * JOINT
+        matrix_vec(part[0].x, x, mut gates)
+        matrix_vec(part[0].h, s.h.view_of()[at..at + JOINT], mut more)
+        vector_add(mut gates, more, 1.0)
+        vector_add(mut gates, part[0].b, 1.0)
+        vector_lstm(gates, mut s.h[at..at + JOINT], mut s.c[at..at + JOINT])
+        vector_copy(mut x, s.h.view_of()[at..at + JOINT])
+    }
+    matrix_vec(d.out, x, mut s.says)
+    vector_add(mut s.says, d.out_b, 1.0)
+}
+
+/// Encoder output, HIDDEN numbers per frame, to word pieces.
+pub fn decoder_run(d: TokenDecoder, enc: [f32]) -> Vec<Token> needs { std.tasks.Tasks } {
+    let n = enc.len() / HIDDEN
+    let x = std.Vec.filled(n * JOINT, 0.0f32)
+    matrix_mul(d.from_encoder, enc, mut x)
+    let s = Memory { h: std.Vec.filled(2 * JOINT, 0.0f32), c: std.Vec.filled(2 * JOINT, 0.0f32), says: std.Vec.filled(JOINT, 0.0f32) }
+    decoder_step(d, BLANK, mut s)
+    let mix = std.Vec.filled(JOINT, 0.0f32)
+    let scores = std.Vec.filled(d.head.rows, 0.0f32)
+    let out: Vec<Token> = []
+    let t: u64 = 0
+    let here: u64 = 0
+    while t < n {
+        vector_sum(mut mix, x.view_of()[t * JOINT..(t + 1) * JOINT], s.says)
+        vector_add(mut mix, d.from_encoder_b, 1.0)
+        vector_relu(mut mix)
+        matrix_vec(d.head, mix, mut scores)
+        for i in 0..d.head_b.len() { scores[i] = scores[i] + d.head_b[i] }
+        let id = vector_top(scores.view_of()[0..BLANK + 1])
+        let jump = vector_top(scores.view_of()[BLANK + 1..BLANK + 1 + JUMPS])
+        if id == BLANK {
+            jump = std.num.max(jump, 1)
+        } else {
+            out.push(Token { id: id, frame: t, frames: jump })
+            decoder_step(d, id, mut s)
+        }
+        here = if jump == 0 { here + 1 } else { 0 }
+        if here == MOST_PER_FRAME { jump = 1; here = 0 }
+        t = t + jump
+    }
+    out
+}

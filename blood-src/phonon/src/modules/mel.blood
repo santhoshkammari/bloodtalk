@@ -1,0 +1,161 @@
+namespace phonon.modules
+
+// Audio -> log-mel spectrogram, the encoder's input. Same steps as _log_mel in
+// fermion/_speech/engine_phonon2_cpu.py: pre-emphasis 0.97, 512-point FFT every
+// 160 samples under a centred 400-sample Hann window, 128 slaney mel bands, log,
+// then each band scaled to mean 0 and deviation 1 over the utterance.
+
+const N_FFT: u64 = 512
+const BINS: u64 = 257
+const HOP: u64 = 160
+const WIN: u64 = 400
+pub const MELS: u64 = 128
+
+pub struct MelPlan {
+    priv window: Vec<f64>,
+    priv cos: Vec<f64>,
+    priv sin: Vec<f64>,
+    priv order: Vec<u64>,
+    /// Weights of all bands, row by row; band m covers bins first[m]..last[m].
+    priv weights: Vec<f64>,
+    priv first: Vec<u64>,
+    priv last: Vec<u64>,
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    if m >= 15.0 { 1000.0 * (6.4f64.ln() / 27.0 * (m - 15.0)).exp() } else { m * 200.0 / 3.0 }
+}
+
+pub fn mel_plan() -> MelPlan {
+    let window = Vec.with_capacity<f64>(WIN)
+    for i in 0..WIN {
+        window.push(0.5 - 0.5 * (std.f64.TAU * i.to_f64() / (WIN - 1).to_f64()).cos())
+    }
+    let cos = Vec.with_capacity<f64>(N_FFT / 2)
+    let sin = Vec.with_capacity<f64>(N_FFT / 2)
+    for i in 0..N_FFT / 2 {
+        let a = std.f64.TAU * i.to_f64() / N_FFT.to_f64()
+        cos.push(a.cos())
+        sin.push(0.0 - a.sin())
+    }
+    let order = Vec.with_capacity<u64>(N_FFT)
+    for i in 0..N_FFT {
+        let r: u64 = 0
+        for b in 0..9 { r = r | (((i >> b) & 1) << (8 - b)) }
+        order.push(r)
+    }
+    // Band edges: 130 points evenly spaced in mels from 0 to 8000 Hz.
+    let top = 15.0 + 8.0f64.ln() * 27.0 / 6.4f64.ln()
+    let edge = Vec.with_capacity<f64>(MELS + 2)
+    for i in 0..MELS + 2 { edge.push(mel_to_hz(top * i.to_f64() / (MELS + 1).to_f64())) }
+    let weights = Vec.with_capacity<f64>(MELS * BINS)
+    let first: Vec<u64> = []
+    let last: Vec<u64> = []
+    for m in 0..MELS {
+        let lo = edge[m]
+        let mid = edge[m + 1]
+        let hi = edge[m + 2]
+        let a: u64 = BINS
+        let z: u64 = 0
+        for k in 0..BINS {
+            let f = 8000.0 * k.to_f64() / 256.0
+            let w = std.f64.max(0.0, std.f64.min((f - lo) / (mid - lo), (hi - f) / (hi - mid)))
+            if w > 0.0 {
+                if a == BINS { a = k }
+                z = k + 1
+            }
+            weights.push(w * 2.0 / (hi - lo))
+        }
+        first.push(std.num.min(a, z))
+        last.push(z)
+    }
+    MelPlan { window: window, cos: cos, sin: sin, order: order, weights: weights, first: first, last: last }
+}
+
+/// Spectrogram frames for `n` samples.
+pub fn mel_frames(n: u64) -> u64 { 1 + n / HOP }
+
+/// In-place 512-point FFT; the input is already in bit-reversed order.
+fn fft(p: MelPlan, mut re: [f64], mut im: [f64]) {
+    let half: u64 = 1
+    while half < N_FFT {
+        let step = N_FFT / (2 * half)
+        let base: u64 = 0
+        while base < N_FFT {
+            for k in 0..half {
+                let c = p.cos[k * step]
+                let s = p.sin[k * step]
+                let i = base + k
+                let j = i + half
+                let xr = re[j] * c - im[j] * s
+                let xi = re[j] * s + im[j] * c
+                re[j] = re[i] - xr
+                im[j] = im[i] - xi
+                re[i] = re[i] + xr
+                im[i] = im[i] + xi
+            }
+            base = base + 2 * half
+        }
+        half = half * 2
+    }
+}
+
+/// `mel_frames(n)` rows of 128 values. Needs at least two frames (160 samples).
+pub fn log_mel(p: MelPlan, audio: [f32]) -> Vec<f32> requires audio.len() >= 160 {
+    let n = audio.len()
+    let frames = mel_frames(n)
+    let out = Vec.filled<f32>(frames * MELS, 0.0)
+    let re = Vec.filled<f64>(N_FFT, 0.0)
+    let im = Vec.filled<f64>(N_FFT, 0.0)
+    let power = Vec.filled<f64>(BINS, 0.0)
+    let pad = (N_FFT - WIN) / 2
+    for t in 0..frames {
+        for i in 0..N_FFT {
+            let v: f64 = 0.0
+            if i >= pad && i < pad + WIN && t * HOP + i >= N_FFT / 2 {
+                let at = t * HOP + i - N_FFT / 2
+                if at < n {
+                    let x = audio[at].to_f64()
+                    if at > 0 { x = x - 0.97 * audio[at - 1].to_f64() }
+                    v = x * p.window[i - pad]
+                }
+            }
+            re[p.order[i]] = v
+            im[i] = 0.0
+        }
+        fft(p, mut re, mut im)
+        for k in 0..BINS { power[k] = re[k] * re[k] + im[k] * im[k] }
+        for m in 0..MELS {
+            let sum: f64 = 0.0
+            for k in p.first[m]..p.last[m] { sum = sum + p.weights[m * BINS + k] * power[k] }
+            out[t * MELS + m] = (sum + 1.0 / 16777216.0).ln().to_f32()
+        }
+    }
+    for m in 0..MELS {
+        let sum: f64 = 0.0
+        for t in 0..frames { sum = sum + out[t * MELS + m].to_f64() }
+        let mean = sum / frames.to_f64()
+        let sq: f64 = 0.0
+        for t in 0..frames {
+            let d = out[t * MELS + m].to_f64() - mean
+            sq = sq + d * d
+        }
+        let scale = (sq / (frames - 1).to_f64()).sqrt() + 0.00001
+        for t in 0..frames { out[t * MELS + m] = ((out[t * MELS + m].to_f64() - mean) / scale).to_f32() }
+    }
+    out
+}
+
+test "a pure tone lights up its own band" {
+    // 1000 Hz sits at mel 15; bands are 0.3444 mel apart, so the peak is band 42 or 43.
+    let p = mel_plan()
+    let tone: Vec<f32> = []
+    for i in 0..16000 {
+        // Silent first half, so the band's scaled value rises in the second half.
+        let a = if i < 8000 { 0.0 } else { 0.5 }
+        tone.push((a * (std.f64.TAU * 1000.0 * i.to_f64() / 16000.0).sin()).to_f32())
+    }
+    let mel = log_mel(p, tone)
+    assert mel.len() == 101 * MELS
+    assert mel[75 * MELS + 42] > 0.9 && mel[25 * MELS + 42] < -0.9
+}
