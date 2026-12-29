@@ -2,7 +2,7 @@ namespace phonon
 
 // phonon-blood: the installed program.
 
-const USAGE: str = "usage: phonon-blood [start | stop | restart | status | run | autostart on|off]"
+const USAGE: str = "usage: phonon-blood [window | start | stop | restart | status | run | autostart on|off]"
 
 /// The speech model: installed with the app, or Fermion's own download.
 fn model_directory() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -19,7 +19,7 @@ fn report(result: (bool, str)) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.tasks.PoolTasks, phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+    provide { std.sys.Host, std.tasks.PoolTasks, phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib, phonon.ffi.xwindow } {
         // A snapshot of the environment, because threads may not call getenv.
         provide { std.sys.Env.Snapshot } { std.sys.Process.exit(run_command()) }
     }
@@ -27,10 +27,11 @@ pub fn main() {
 
 fn run_command() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
-            phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+            phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib, phonon.ffi.xwindow } {
     let args = std.os.args()
-    let verb = if args.len() > 0 { args[0].clone() } else { "start" }
+    let verb = if args.len() > 0 { args[0].clone() } else { "window" }
     match verb {
+        "window" => phonon.modules.window_run(),
         "run" => phonon.modules.dictation_run(model_directory()),
         "start" => report(phonon.modules.engine_start()),
         "stop" => report(phonon.modules.engine_stop()),

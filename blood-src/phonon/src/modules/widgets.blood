@@ -1,0 +1,148 @@
+namespace phonon.modules
+
+// The few controls the window is made of. Every control is a function that
+// draws itself and says whether it was just clicked, so there is no tree of
+// widgets to keep up to date: the window is drawn from its data each time.
+
+const BACK: u32 = 0xff0a0a0a
+const PANEL: u32 = 0xff151313
+const RAISED: u32 = 0xff221e1e
+const HOVER: u32 = 0xff302828
+const LINE: u32 = 0xff2a2525
+const INK: u32 = 0xffedece7
+const MUTED: u32 = 0xff989089
+const BLOOD: u32 = 0xffdc1f3a
+const BLOOD_BRIGHT: u32 = 0xffff4057
+const CALM: u32 = 0xff4cc38a
+
+@derive(Copy)
+pub struct Fonts {
+    body: std.ffi.MutPtr<u8>,
+    bold: std.ffi.MutPtr<u8>,
+    small: std.ffi.MutPtr<u8>,
+    title: std.ffi.MutPtr<u8>,
+    mono: std.ffi.MutPtr<u8>,
+    brand: std.ffi.MutPtr<u8>,
+}
+
+pub struct Ui {
+    canvas: phonon.ffi.Canvas,
+    font: Fonts,
+    x: i32,
+    y: i32,
+    /// The left button was pressed since the last drawing.
+    click: bool,
+}
+
+/// What a button looks like: quiet, or the one main action of a page.
+@derive(Copy, Eq, Show)
+pub enum Look { Quiet, Main, On }
+
+fn fonts_open(d: std.ffi.MutPtr<u8>) -> Fonts needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
+    Fonts {
+        body: phonon.ffi.font_open(d, "Sans-10"),
+        bold: phonon.ffi.font_open(d, "Sans-10:bold"),
+        small: phonon.ffi.font_open(d, "Sans-9"),
+        title: phonon.ffi.font_open(d, "JetBrains Mono,monospace-16:bold"),
+        mono: phonon.ffi.font_open(d, "JetBrains Mono,monospace-9"),
+        brand: phonon.ffi.font_open(d, "JetBrains Mono,monospace-13:bold"),
+    }
+}
+
+fn Ui.over(ui: Ui, x: i32, y: i32, w: i32, h: i32) -> bool {
+    ui.x >= x && ui.x < x + w && ui.y >= y && ui.y < y + h
+}
+
+fn Ui.text(ui: Ui, font: std.ffi.MutPtr<u8>, x: i32, y: i32, text: str, color: u32) needs { phonon.ffi.xdraw } {
+    phonon.ffi.canvas_text(ui.canvas, font, x, y, text, color)
+}
+
+fn Ui.width(ui: Ui, font: std.ffi.MutPtr<u8>, text: str) -> i32 needs { phonon.ffi.xdraw } {
+    phonon.ffi.text_width(ui.canvas.d, font, text)
+}
+
+/// A button 32 pixels high; its width follows from the label.
+fn Ui.button_width(ui: Ui, label: str) -> i32 needs { phonon.ffi.xdraw } { ui.width(ui.font.body, label) + 28 }
+
+fn Ui.button(ui: Ui, x: i32, y: i32, w: i32, label: str, look: Look, under: u32) -> bool needs { phonon.ffi.xdraw } {
+    let over = ui.over(x, y, w, 32)
+    let back = match look {
+        .Main => if over { BLOOD_BRIGHT } else { BLOOD },
+        .On => 0xff4a1a22,
+        .Quiet => if over { HOVER } else { RAISED },
+    }
+    phonon.ffi.canvas_round(ui.canvas, x, y, w, 32, 7, back, under)
+    ui.text(ui.font.body, x + (w - ui.width(ui.font.body, label)) / 2, y + 21, label, INK)
+    over && ui.click
+}
+
+fn Ui.toggle(ui: Ui, x: i32, y: i32, on: bool, under: u32) -> bool needs { phonon.ffi.xdraw } {
+    phonon.ffi.canvas_round(ui.canvas, x, y + 4, 44, 24, 12, if on { BLOOD } else { HOVER }, under)
+    phonon.ffi.canvas_round(ui.canvas, if on { x + 23 } else { x + 3 }, y + 7, 18, 18, 9, INK, if on { BLOOD } else { HOVER })
+    ui.click && ui.over(x, y, 44, 32)
+}
+
+/// "−  1.0 s  +": -1, 0 or 1. Its right end is at `right`.
+fn Ui.stepper(ui: Ui, right: i32, y: i32, w: i32, label: str, less: str, more: str, under: u32) -> i32 needs { phonon.ffi.xdraw } {
+    let down = ui.button(right - w, y, 32, less, .Quiet, under)
+    let up = ui.button(right - 32, y, 32, more, .Quiet, under)
+    let shown = ui.fit(ui.font.body, label, w - 76)
+    ui.text(ui.font.body, right - w + (w - ui.width(ui.font.body, shown)) / 2, y + 21, shown, INK)
+    if down { -1 } else if up { 1 } else { 0 }
+}
+
+/// The text, or as much of it as fits followed by "…".
+fn Ui.fit(ui: Ui, font: std.ffi.MutPtr<u8>, text: str, room: i32) -> str needs { phonon.ffi.xdraw } {
+    // no letter is narrower than 2 pixels, so longer text cannot fit anyway
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), (std.num.max(room, 0) / 2).to_u64()))
+    if end == text.len() && ui.width(font, text) <= room { return text.clone() }
+    let (low, high) = (0u64, end)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if ui.width(font, "${text[0..std.text.floor_char_boundary(text, middle)]}…") <= room { low = middle } else { high = middle - 1 }
+    }
+    "${std.text.trim_end(text[0..std.text.floor_char_boundary(text, low)])}…"
+}
+
+/// The text as lines no wider than `room`; its own line ends are kept.
+fn Ui.wrap(ui: Ui, font: std.ffi.MutPtr<u8>, text: str, room: i32) -> Vec<str> needs { phonon.ffi.xdraw } {
+    let space = ui.width(font, "n n") - ui.width(font, "nn")
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        let widths: Vec<i32> = []
+        for w in words { widths.push(ui.width(font, w)) }
+        for l in wrap_words(words, widths, space, room) { out.push(l.clone()) }
+    }
+    out
+}
+
+fn wrap_words(words: Vec<str>, widths: Vec<i32>, space: i32, room: i32) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let used: i32 = 0
+    for i in 0..words.len() {
+        let last = out.len() - 1
+        if used == 0 {
+            out[last].push(words[i])
+            used = widths[i]
+        } else if used + space + widths[i] <= room {
+            out[last].push(" ")
+            out[last].push(words[i])
+            used += space + widths[i]
+        } else {
+            out.push(words[i].clone())
+            used = widths[i]
+        }
+    }
+    out
+}
+
+test "words wrap at the edge and a word that is too wide gets its own line" {
+    let words: Vec<str> = ["aa", "bb", "cccccccc", "d"]
+    let lines = wrap_words(words, [20, 20, 80, 10], 5, 50)
+    assert lines.len() == 3
+    assert lines[0] == "aa bb"
+    assert lines[1] == "cccccccc"
+    assert lines[2] == "d"
+    assert wrap_words([], [], 5, 50).len() == 1
+}

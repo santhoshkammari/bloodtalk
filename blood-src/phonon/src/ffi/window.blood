@@ -1,0 +1,68 @@
+namespace phonon.ffi
+
+// What an ordinary window needs beyond a canvas: a name for the desktop to
+// match with its icon, a smallest size, a close button that asks, and typed
+// letters.
+
+/// Two atoms or one, as XChangeProperty wants them: 64 bits each.
+@repr(C)
+@derive(Copy)
+pub struct AtomValue { atom: u64 }
+
+/// XSizeHints as a property: 18 numbers of 64 bits.
+@repr(C)
+@derive(Copy)
+pub struct SizeHintValues { values: [u64; 18] }
+
+@repr(C)
+@derive(Copy)
+pub struct KeyText { bytes: [u8; 32] }
+
+extern service xwindow {
+    fn intern_atom(d: std.ffi.MutPtr<u8>, name: std.ffi.CStr, only_existing: i32) -> u64 = "XInternAtom"
+    fn set_bytes(d: std.ffi.MutPtr<u8>, w: u64, property: u64, type: u64, format: i32, mode: i32, bytes: [u8]) -> i32 = "XChangeProperty"
+    fn set_atom(d: std.ffi.MutPtr<u8>, w: u64, property: u64, type: u64, format: i32, mode: i32, mut value: AtomValue, count: i32) -> i32 = "XChangeProperty"
+    fn set_hints(d: std.ffi.MutPtr<u8>, w: u64, property: u64, type: u64, format: i32, mode: i32, mut value: SizeHintValues, count: i32) -> i32 = "XChangeProperty"
+    fn lookup_string(mut ev: XEvent, mut text: KeyText, room: i32, mut keysym: Cell, state: Option<std.ffi.Ptr<u8>>) -> i32 = "XLookupString"
+}
+
+fn atom(d: std.ffi.MutPtr<u8>, name: str) -> u64 needs { xwindow } {
+    provide { std.mem.Arena } {
+        try { xwindow.intern_atom(d, std.ffi.CStr.from_str(name)?, 0) } catch { std.Malformed { .. } => 0 }
+    }
+}
+
+/// Make the canvas a proper application window. `class` is the name in the
+/// desktop entry's StartupWMClass.
+pub fn window_setup(c: Canvas, class: str, title: str, min_width: u32, min_height: u32) needs { xwindow } {
+    // 31 STRING, 67 WM_CLASS, 4 ATOM, 40 WM_NORMAL_HINTS, 41 WM_SIZE_HINTS
+    let _ = xwindow.set_bytes(c.d, c.window, 67, 31, 8, 0, std.bytes.of_str("$class\0$class\0"))
+    let utf8 = atom(c.d, "UTF8_STRING")
+    let _ = xwindow.set_bytes(c.d, c.window, atom(c.d, "_NET_WM_NAME"), utf8, 8, 0, std.bytes.of_str(title))
+    let _ = xwindow.set_bytes(c.d, c.window, 39, 31, 8, 0, std.bytes.of_str(title))
+    let close = AtomValue { atom: atom(c.d, "WM_DELETE_WINDOW") }
+    let _ = xwindow.set_atom(c.d, c.window, atom(c.d, "WM_PROTOCOLS"), 4, 32, 0, mut close, 1)
+    let hints = SizeHintValues { values: [0; 18] }
+    hints.values[0] = 16 // PMinSize
+    hints.values[5] = min_width.to_u64()
+    hints.values[6] = min_height.to_u64()
+    let _ = xwindow.set_hints(c.d, c.window, 40, 41, 32, 0, mut hints, 18)
+}
+
+
+
+/// The new size in a ConfigureNotify event (XConfigureEvent.width at byte 56).
+pub fn event_size(ev: XEvent) -> (u32, u32) { ((ev.time & 0xffffffff).to_u32(), (ev.time >> 32).to_u32()) }
+
+/// The pressed key: its keysym, and the letter it types, "" for none.
+pub fn event_key(ev: XEvent) -> (u64, str) needs { xwindow } {
+    let copy = ev
+    let text = KeyText { bytes: [0; 32] }
+    let keysym = Cell { value: 0 }
+    let n = xwindow.lookup_string(mut copy, mut text, 32, mut keysym, .None)
+    if n != 1 || text.bytes[0] < 32 || text.bytes[0] == 127 { return (keysym.value, "") }
+    // Latin-1 to UTF-8
+    let b = text.bytes[0]
+    let bytes: Vec<u8> = if b < 128 { [b] } else { [0xc0 | (b >> 6), 0x80 | (b & 0x3f)] }
+    (keysym.value, std.text.from_utf8_lossy(bytes))
+}

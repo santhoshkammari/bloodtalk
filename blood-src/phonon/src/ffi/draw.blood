@@ -48,7 +48,7 @@ pub struct MonitorList { list: [Monitor; 16] }
 /// XQueryPointer writes eight values through pointers.
 @repr(C)
 @derive(Copy)
-pub struct Cell { value: u64 }
+pub struct Cell { pub value: u64 }
 
 extern service xdraw {
     fn create_window(d: std.ffi.MutPtr<u8>, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, depth: i32,
@@ -256,6 +256,27 @@ pub fn canvas_round(c: Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, color: u3
         }
         canvas_fill(c, x + solid, y + row, w - 2 * solid, 1, color)
         canvas_fill(c, x + solid, y + h - 1 - row, w - 2 * solid, 1, color)
+    }
+}
+
+/// The drop of the logo, `h` tall and centred on `cx`: a circle with a point
+/// on top whose sides curve in.
+pub fn canvas_drop(c: Canvas, cx: i32, y: i32, h: i32, color: u32, under: u32) needs { xdraw } {
+    // the circle is 0.34 h in radius; the point's sides meet it 0.47 h down
+    let r = h.to_f64() * 0.34
+    let middle = h.to_f64() - r
+    let meet = h.to_f64() * 0.47
+    let meet_half = std.f64.sqrt(r * r - (middle - meet) * (middle - meet))
+    for row in 0..h {
+        let t = row.to_f64() + 0.5
+        let half = if t < meet {
+            let up = t / meet
+            meet_half * up * (0.45 + 0.55 * up)
+        } else { std.f64.sqrt(std.num.max(r * r - (t - middle) * (t - middle), 0.0)) }
+        let whole = half.to_i32()
+        let part = ((half - whole.to_f64()) * 16.0).to_u32()
+        canvas_fill(c, cx - whole, y + row, 2 * whole, 1, color)
+        for px in [cx - whole - 1, cx + whole] { canvas_fill(c, px, y + row, 1, 1, blend(color, under, part)) }
     }
 }
 
