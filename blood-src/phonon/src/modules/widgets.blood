@@ -40,12 +40,12 @@ pub enum Look { Quiet, Main, On }
 
 fn fonts_open(d: std.ffi.MutPtr<u8>) -> Fonts needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
     Fonts {
-        body: phonon.ffi.font_open(d, "Sans-10"),
-        bold: phonon.ffi.font_open(d, "Sans-10:bold"),
-        small: phonon.ffi.font_open(d, "Sans-9"),
-        title: phonon.ffi.font_open(d, "JetBrains Mono,monospace-16:bold"),
-        mono: phonon.ffi.font_open(d, "JetBrains Mono,monospace-9"),
-        brand: phonon.ffi.font_open(d, "JetBrains Mono,monospace-13:bold"),
+        body: phonon.ffi.font_open(d, "Sans:pixelsize=14"),
+        bold: phonon.ffi.font_open(d, "Sans:pixelsize=14:bold"),
+        small: phonon.ffi.font_open(d, "Sans:pixelsize=12.5"),
+        title: phonon.ffi.font_open(d, "JetBrains Mono,monospace:pixelsize=21:bold"),
+        mono: phonon.ffi.font_open(d, "JetBrains Mono,monospace:pixelsize=12.5"),
+        brand: phonon.ffi.font_open(d, "JetBrains Mono,monospace:pixelsize=17:bold"),
     }
 }
 

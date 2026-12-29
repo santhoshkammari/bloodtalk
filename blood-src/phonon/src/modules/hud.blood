@@ -54,7 +54,7 @@ pub struct Hud {
 pub fn hud_open(d: std.ffi.MutPtr<u8>) -> Hud needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
     let canvas = phonon.ffi.canvas_open(d, 0, 0, HUD_WIDTH.to_u32(), HUD_HEIGHT.to_u32(), true, 0x8000)
     phonon.ffi.canvas_title(canvas, "Dictation")
-    Hud { canvas: canvas, font: phonon.ffi.font_open(d, "Sans-10"), state: .Hidden, hide_at: .None }
+    Hud { canvas: canvas, font: phonon.ffi.font_open(d, "Sans:pixelsize=14"), state: .Hidden, hide_at: .None }
 }
 
 /// Show a state, on the screen the pointer is on now.
