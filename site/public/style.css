@@ -1,0 +1,82 @@
+@font-face { font-family: "Big Shoulders"; src: url(big-shoulders.woff2) format("woff2"); font-weight: 500 900; font-display: swap }
+@font-face { font-family: "Instrument Sans"; src: url(instrument-sans.woff2) format("woff2"); font-weight: 400 700; font-display: swap }
+:root { --ink: #0a0a0a; --bone: #edece7; --ash: #a39b93; --blood: #c4142f; --fresh: #ff4057; --edge: clamp(18px, 2.6vw, 56px) }
+* { box-sizing: border-box; margin: 0 }
+html { scroll-behavior: smooth; background: var(--ink) }
+body { color: var(--bone); font: 400 clamp(17px, 1.2vw, 21px)/1.5 "Instrument Sans", system-ui, sans-serif; overflow-x: hidden }
+a { color: inherit; text-decoration-color: var(--fresh); text-underline-offset: .2em }
+a:hover { color: var(--fresh) }
+:focus-visible { outline: 3px solid var(--fresh); outline-offset: 3px }
+h1, h2 { font-family: "Big Shoulders", Impact, sans-serif; font-weight: 900; line-height: .92; letter-spacing: -.01em; text-wrap: balance }
+h2 { font-size: clamp(44px, 5.4vw, 108px) }
+section { padding: clamp(56px, 7vw, 130px) var(--edge) }
+header, footer { display: flex; justify-content: space-between; align-items: center; gap: 24px; padding: 16px var(--edge) }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; text-decoration: none }
+nav { display: flex; gap: clamp(16px, 2vw, 36px) }
+nav a { text-decoration: none }
+
+.hero { padding: clamp(8px, 1vw, 20px) 0 clamp(40px, 4vw, 72px) }
+h1 { font-size: 9.55vw; white-space: nowrap; padding: 0 var(--edge); line-height: .95 }
+.intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.1fr); gap: 20px 4vw; align-items: center; padding: clamp(24px, 2.2vw, 44px) var(--edge) 24px }
+.command { display: flex; align-items: center; min-width: 0; border: 1px solid #4a3034; background: #160c0e; border-radius: 6px }
+.command code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; padding: 14px 16px; font: 500 clamp(12.5px, .9vw, 17px)/1.4 ui-monospace, "DejaVu Sans Mono", monospace; scrollbar-width: none }
+button { font: 600 1em/1 "Instrument Sans", system-ui, sans-serif; color: var(--bone); background: none; border: 1px solid #6a4a4e; border-radius: 6px; padding: 14px 20px; cursor: pointer; white-space: nowrap }
+button:hover { border-color: var(--fresh) }
+button.main, .command button { background: var(--blood); border-color: var(--blood) }
+button.main:hover, .command button:hover { background: #dc1f3a }
+.command button { align-self: stretch; border-radius: 0 5px 5px 0 }
+.picture { position: relative }
+canvas { display: block; width: 100%; height: clamp(230px, 44vh, 560px) }
+#head { position: absolute; inset: 0 0 0 auto; background: rgb(10 10 10 / .72); border-left: 2px solid var(--bone); pointer-events: none }
+#words { position: relative; height: 2em; font-size: 1.12vw; font-weight: 600 }
+#words span { position: absolute; top: 0; white-space: nowrap; transition: color .12s }
+#words span.later { color: #4d4543 }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px var(--edge) 0 }
+#note { color: var(--ash); margin-left: 8px }
+
+.speed { background: var(--blood) }
+.top { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px 4vw; align-items: end; margin-bottom: clamp(40px, 5vw, 90px) }
+.speed h2 { font-size: clamp(48px, 7.6vw, 160px) }
+.lead { max-width: 48ch; font-size: 1.1em }
+.bars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 40px clamp(24px, 3vw, 60px) }
+figcaption { font-weight: 600; margin-bottom: 12px }
+.bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; height: clamp(36px, 3.4vw, 60px) }
+.bar i { flex: none; width: calc((100% - 6.2em) * var(--w)); min-width: 3px; height: 100%; background: #6f0c1c }
+.bar.us i { background: var(--bone) }
+.bar b { font-weight: 600; white-space: nowrap }
+.bar.us b { font: 900 clamp(30px, 2.7vw, 52px)/1 "Big Shoulders", Impact, sans-serif }
+.key { display: flex; gap: 28px; margin-top: 34px }
+.key span::before { content: ""; display: inline-block; width: .8em; height: .8em; margin-right: .5em; background: #6f0c1c }
+.key .us::before { background: var(--bone) }
+.fine { max-width: 95ch; margin-top: 14px; font-size: .9em }
+
+.window { display: grid; grid-template-columns: 1fr 1fr; gap: 56px clamp(28px, 4vw, 80px) }
+.window > div { display: grid; grid-template-rows: subgrid; grid-row: span 3; gap: 18px }
+.window p { max-width: 52ch; color: #cbc5bd }
+.window img { width: 100%; height: auto; border-radius: 8px; border: 1px solid #2f2727 }
+
+.blood { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 40px 4vw; align-items: center; background: #160709 }
+.blood p { max-width: 52ch; margin-top: 20px }
+pre { overflow-x: auto; font: 500 clamp(13px, 1.12vw, 20px)/1.6 ui-monospace, "DejaVu Sans Mono", monospace; border-left: 6px solid var(--blood); padding-left: clamp(16px, 2vw, 36px) }
+pre u { color: var(--fresh); text-decoration: none }
+
+.install h2 { font-size: clamp(56px, 11vw, 220px) }
+.command.big { margin: 34px 0 48px }
+.command.big code { font-size: clamp(13px, 1.45vw, 27px); padding: 22px 24px }
+dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px clamp(24px, 3vw, 60px) }
+dt { font-weight: 700; color: var(--fresh) }
+dd { margin-top: 6px }
+footer { border-top: 1px solid #2f2727; color: var(--ash); flex-wrap: wrap }
+
+@media (max-width: 900px) {
+  nav a:not(:last-child) { display: none }
+  h1 { white-space: normal; font-size: 24vw; line-height: .86 }
+  h1 span { display: block }
+  .intro, .top, .window, .blood { grid-template-columns: minmax(0, 1fr) }
+  .bars, dl { grid-template-columns: minmax(0, 1fr) }
+  .picture canvas { height: 230px }
+  #words { height: auto; padding: 14px var(--edge) 4px; font-size: 19px }
+  #words span { position: static; white-space: normal }
+  #note { margin-left: 0 }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } #words span { transition: none } }

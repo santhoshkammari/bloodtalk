@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodtalk: hold a key, talk, it types</title>
+<meta name="description" content="Fast speech to text on your CPU, for Linux. Private, free and open source. One 1 MB program written in Blood.">
+<meta property="og:title" content="Bloodtalk: hold a key, talk, it types">
+<meta property="og:description" content="Fast speech to text on your CPU, for Linux. Private, free and open source.">
+<meta property="og:image" content="https://santhoshkammari.github.io/bloodtalk/social.png">
+<meta property="og:url" content="https://santhoshkammari.github.io/bloodtalk/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="bloodtalk.svg">
+<link rel="preload" href="big-shoulders.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#top"><img src="bloodtalk.svg" alt="" width="34" height="34">Bloodtalk</a>
+  <nav><a href="#speed">Speed</a><a href="#window">Window</a><a href="#blood">Blood</a><a href="#install">Install</a><a href="https://github.com/santhoshkammari/bloodtalk">GitHub</a></nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <h1><span>Hold a key.</span> <span>Talk.</span> <span>It types.</span></h1>
+    <div class="intro">
+      <p>Speech to text for Linux that runs on your CPU. No GPU, no account, no cloud. Your voice stays on your computer.</p>
+      <div class="command"><code>curl -fsSL https://raw.githubusercontent.com/santhoshkammari/bloodtalk/main/install.sh | bash</code><button data-copy>Copy</button></div>
+    </div>
+    <div class="picture">
+      <canvas id="picture" width="902" height="224" role="img" aria-label="Spectrogram of the clip: dark where it is quiet, red to white where it is loud"></canvas>
+      <div id="head" hidden></div>
+    </div>
+    <p id="words" aria-label="What Bloodtalk heard"></p>
+    <div class="controls">
+      <button id="play" class="main">Play the clip</button>
+      <button id="mic">Use my microphone</button>
+      <p id="note">9.0 s of speech, turned into this text in 0.28 s on a laptop i5.</p>
+    </div>
+    <audio id="clip" src="clip.wav" preload="auto"></audio>
+  </section>
+
+  <section class="speed" id="speed">
+    <div class="top">
+    <h2>Your text is there before you reach for the mouse</h2>
+    <p class="lead">Bloodtalk works while you speak, so only the last words are left when you let go. It replaced a Python app that used the same speech model. These are the two, side by side.</p>
+    </div>
+    <div class="bars">
+      <figure><figcaption>Usual wait after you let go</figcaption>
+        <div class="bar us" style="--w:.667"><i></i><b>0.14 s</b></div><div class="bar" style="--w:1"><i></i><b>0.21 s</b></div></figure>
+      <figure><figcaption>Longest wait</figcaption>
+        <div class="bar us" style="--w:.302"><i></i><b>0.32 s</b></div><div class="bar" style="--w:1"><i></i><b>1.06 s</b></div></figure>
+      <figure><figcaption>Most memory used</figcaption>
+        <div class="bar us" style="--w:.449"><i></i><b>456 MB</b></div><div class="bar" style="--w:1"><i></i><b>1,015 MB</b></div></figure>
+      <figure><figcaption>Program size, without the model</figcaption>
+        <div class="bar us" style="--w:.004"><i></i><b>1 MB</b></div><div class="bar" style="--w:1"><i></i><b>1,800 MB</b></div></figure>
+    </div>
+    <p class="key"><span class="us">Bloodtalk</span><span>The Python app</span></p>
+    <p class="fine">481 s of LibriSpeech read aloud to both, 1,150 words, on an i5-1135G7 without a GPU. Both got 49 words wrong. Processors without AVX-512 VNNI take about three times as long, which is still 8 times faster than speech.</p>
+  </section>
+
+  <section class="window" id="window">
+    <div>
+      <h2>Everything you said, kept for you only</h2>
+      <p>Search it, copy it, export it. Press Ctrl+Alt+V to type the latest one again. Sound is deleted as soon as it is text.</p>
+      <img src="history.png" alt="The history page: a list of dictations with a search box" loading="lazy">
+    </div>
+    <div>
+      <h2>Any key you like</h2>
+      <p>Hold F9 to talk, or tap it once and speak hands-free until the next tap. Change the key, the microphone and the way it types.</p>
+      <img src="settings.png" alt="The settings page: shortcut, microphone and typing options" loading="lazy">
+    </div>
+  </section>
+
+  <section class="blood" id="blood">
+    <div>
+      <h2>Blood, all the way down</h2>
+      <p>The speech engine, the shortcut, the live text and the window are all written in <a href="https://blood-lang.org">Blood</a>. No Python, no C of ours, no machine learning library.</p>
+      <p>So is the picture at the top. It comes from the same sound code the app uses, built for the browser: 17 KB of WebAssembly. <span id="cost"></span></p>
+      <p><a class="more" href="https://github.com/santhoshkammari/bloodtalk/tree/main/src">Read the source</a></p>
+    </div>
+<pre><code><u>/// Audio in, 128 bands of sound every 10 ms out.</u>
+<u>/// The app and this page both run it.</u>
+for t in 0..frames {
+    ...
+    fft(p, mut re, mut im)
+    for k in 0..BINS {
+        power[k] = re[k] * re[k] + im[k] * im[k]
+    }
+    for m in 0..MELS {
+        let sum: f64 = 0.0
+        for k in p.first[m]..p.last[m] {
+            sum = sum + p.weights[m * BINS + k] * power[k]
+        }
+        out[t * MELS + m] = (sum + 1.0 / 16777216.0).ln().to_f32()
+    }
+}</code></pre>
+  </section>
+
+  <section class="install" id="install">
+    <h2>One line. No sudo.</h2>
+    <div class="command big"><code>curl -fsSL https://raw.githubusercontent.com/santhoshkammari/bloodtalk/main/install.sh | bash</code><button data-copy>Copy</button></div>
+    <dl>
+      <div><dt>Works on</dt><dd>Linux with X11, on x86-64 processors with AVX2 (most since 2013). On Wayland the shortcut and typing only reach X11 apps.</dd></div>
+      <div><dt>Speaks</dt><dd>English only, for now.</dd></div>
+      <div><dt>Downloads</dt><dd>A 0.6 MB program, and once the 164 MB <a href="https://huggingface.co/FermionResearch/Phonon-2.5-English">Phonon-2.5</a> speech model. After that it never goes online.</dd></div>
+      <div><dt>Costs</dt><dd>Nothing. The code is open source and the model is CC BY 4.0.</dd></div>
+    </dl>
+  </section>
+</main>
+<footer>
+  <a class="brand" href="https://github.com/santhoshkammari/bloodtalk"><img src="bloodtalk.svg" alt="" width="28" height="28">Bloodtalk on GitHub</a>
+  <p>Voice clip from <a href="https://www.openslr.org/12">LibriSpeech</a>, CC BY 4.0.</p>
+</footer>
+<script src="page.js" type="module"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+Package {
+    name: "phonon"
+    version: "3.0.0"
+    ffi: Ffi { symbols: ["height", "columns", "paint"] }
+}

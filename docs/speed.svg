@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="270" viewBox="0 0 880 270" role="img" aria-labelledby="t d">
-  <title id="t">Phonon Blood against the Python app</title>
-  <desc id="d">Longest wait after letting go of the key: 0.32 seconds in Blood, 1.06 seconds in Python. Peak memory: 456 MB in Blood, 1,015 MB in Python.</desc>
+  <title id="t">Bloodtalk against the Python app</title>
+  <desc id="d">Longest wait after letting go of the key: 0.32 seconds in Bloodtalk, 1.06 seconds in Python. Peak memory: 456 MB in Bloodtalk, 1,015 MB in Python.</desc>
   <style>
     text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #989089; font-size: 14px }
     .h { fill: #edece7; font-size: 21px; font-weight: 700 }
@@ -11,18 +11,18 @@
   <rect width="880" height="270" rx="12" fill="#0a0a0a"/>
   <text class="h" x="32" y="44">Same model: longest wait 3.3× shorter, memory 2.2× smaller</text>
   <text class="p" x="32" y="92">Longest wait after you let go (seconds)</text>
-  <text x="32" y="129">Blood</text>
-  <rect x="92" y="112" width="79" height="26" rx="4" fill="#dc1f3a"/>
-  <text class="b" x="181" y="130">0.32</text>
+  <text x="32" y="129">Bloodtalk</text>
+  <rect x="112" y="112" width="79" height="26" rx="4" fill="#dc1f3a"/>
+  <text class="b" x="201" y="130">0.32</text>
   <text x="32" y="171">Python</text>
-  <rect x="92" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
-  <text x="362" y="172">1.06</text>
+  <rect x="112" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
+  <text x="382" y="172">1.06</text>
   <text class="p" x="456" y="92">Peak memory (MB)</text>
-  <text x="456" y="129">Blood</text>
-  <rect x="516" y="112" width="117" height="26" rx="4" fill="#dc1f3a"/>
-  <text class="b" x="643" y="130">456</text>
+  <text x="456" y="129">Bloodtalk</text>
+  <rect x="536" y="112" width="117" height="26" rx="4" fill="#dc1f3a"/>
+  <text class="b" x="663" y="130">456</text>
   <text x="456" y="171">Python</text>
-  <rect x="516" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
-  <text x="786" y="172">1,015</text>
+  <rect x="536" y="154" width="260" height="26" rx="4" fill="#5b5450"/>
+  <text x="806" y="172">1,015</text>
   <text class="n" x="32" y="238">Live dictation, 481 s of LibriSpeech speech in 10 recordings, played in real time · i5-1135G7, 8 threads, no GPU · Dec 2026</text>
 </svg>

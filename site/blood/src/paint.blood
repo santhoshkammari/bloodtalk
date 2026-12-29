@@ -1,0 +1,70 @@
+namespace phonon
+
+// The moving picture on the website. The spectrogram is the app's own
+// src/modules/mel.blood; this file only turns it into pixels.
+
+const DRIPS: u64 = 96
+const HEIGHT: u64 = phonon.modules.MELS + DRIPS
+
+/// Rows of the picture.
+@export("height") pub fn height() -> u32 { HEIGHT.to_u32() }
+
+/// Columns for `samples` samples of 16 kHz sound.
+@export("columns") pub fn columns(samples: u32) -> u32 { phonon.modules.mel_frames(samples.to_u64()).to_u32() }
+
+fn put(mut pixels: [u8], at: u64, heat: f64) {
+    // Black, blood red, then almost white.
+    let h = std.f64.max(0.0, std.f64.min(1.0, heat))
+    let red = std.f64.min(1.0, h * 1.7)
+    let rest = std.f64.max(0.0, h - 0.55) / 0.45
+    pixels[4 * at] = (10.0 + 245.0 * red).to_u8()
+    pixels[4 * at + 1] = (10.0 + 20.0 * red + 200.0 * rest * rest).to_u8()
+    pixels[4 * at + 2] = (10.0 + 45.0 * red + 165.0 * rest * rest).to_u8()
+    pixels[4 * at + 3] = 255
+}
+
+/// Paints `audio` into `pixels` (RGBA, columns x height). Low notes are at the
+/// bottom, and loud moments drip.
+@export("paint") pub fn paint(audio: [f32], mut pixels: [u8]) -> u32 {
+    let bands = phonon.modules.MELS
+    if audio.len() < 160 { return 0 }
+    let cols = phonon.modules.mel_frames(audio.len())
+    if pixels.len() < cols * HEIGHT * 4 { return 0 }
+    let mel = phonon.modules.log_mel(phonon.modules.mel_plan(), audio)
+    for c in 0..cols {
+        for m in 0..bands {
+            put(mut pixels, (bands - 1 - m) * cols + c, (mel[c * bands + m].to_f64() + 0.2) / 2.6)
+        }
+        for y in bands..HEIGHT { put(mut pixels, y * cols + c, 0.0) }
+    }
+    // One drip for every nine columns, as long as that moment was loud.
+    let slot: u64 = 0
+    while slot * 9 + 9 <= cols {
+        let loud: f64 = 0.0
+        for c in slot * 9..slot * 9 + 9 {
+            for m in 0..40 { loud = loud + mel[c * bands + m].to_f64() / 360.0 }
+        }
+        let uneven = ((slot * 7919) % 13).to_f64() / 13.0
+        let long = std.f64.max(0.0, std.f64.min(1.0, loud * (0.35 + 0.65 * uneven))) * (DRIPS - 4).to_f64()
+        let middle = slot * 9 + 4
+        for y in 0..long.to_u64() {
+            let down = y.to_f64() / long
+            // Thick where it leaves the picture, thin, then a round drop.
+            let left = long.to_u64() - 1 - y
+            let wide: u64 = if left == 0 { 0 } else if left == 1 { 1 } else if y < 2 || left < 6 { 2 } else if left == 6 || y < 5 { 1 } else { 1 }
+            for c in middle - wide..middle + wide + 1 { put(mut pixels, (bands + y) * cols + c, 0.5 - 0.12 * (1.0 - down)) }
+        }
+        slot = slot + 1
+    }
+    cols.to_u32()
+}
+
+test "sound paints, silence does not drip" {
+    let tone: Vec<f32> = []
+    for i in 0..16000 { tone.push((if i < 8000 { 0.0 } else { 0.5 * (std.f64.TAU * 400.0 * i.to_f64() / 16000.0).sin() }).to_f32()) }
+    let pixels = Vec.filled<u8>(101 * HEIGHT * 4, 0)
+    assert paint(tone, mut pixels) == 101
+    assert pixels[3] == 255
+    // Under the silent half the picture stays black.
+    assert pixels[4 * ((phonon.modules.MELS + 2) * 101 + 13)] == 10
+}
