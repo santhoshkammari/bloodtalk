@@ -1,0 +1,59 @@
+namespace phonon.types
+
+// u01: shared data types for the whole phonon package (CONTRACT.md "Data contract").
+// Defined once here; every other module imports phonon.types.* and never redefines
+// them. Python reference: phonon-dictation (Chunk ~ on_audio buffers, Segment ~
+// live_decode.py segments, DecodeResult ~ engine output with word timings).
+
+/// One block of captured audio: 16 kHz mono float in [-1, 1].
+/// Produced by src/ffi/audio.blood (arecord pipe), consumed by the segmenter.
+pub struct Chunk {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+}
+
+/// A span of audio cut out of the stream by pause segmentation.
+/// start_ms/end_ms are milliseconds from the start of the capture session.
+pub struct Segment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub pcm: Vec<f32>,
+}
+
+/// One transcribed word with its timing, as reported by the engine.
+pub struct WordTiming {
+    pub word: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Engine decode output: the transcript text plus per-word timings.
+pub struct DecodeResult {
+    pub text: str,
+    pub words: Vec<WordTiming>,
+}
+
+/// Lifecycle of the transcription engine child process.
+/// Copy is sensible here: a fieldless enum, cheap to copy by value. The
+/// other contract types own Vec<f32>/Vec<WordTiming> buffers, so they are
+/// move-only (Copy would double-free) — deliberately not derived.
+@derive(Copy)
+pub enum EngineState {
+    /// Not running.
+    Stopped,
+    /// Started but not yet answering.
+    Starting,
+    /// Running and answering.
+    Ready,
+    /// Crashed or refused to start.
+    Failed,
+}
+
+/// A parsed dictation shortcut, e.g. { modifiers: ["ctrl"], key: "space" }.
+/// Modifiers are canonical lowercase names (ctrl, alt, shift, super);
+/// key is the canonical key name (space, return, f9, comma, ...).
+/// Ported from phonon-dictation/hotkey.py HotkeySpec.
+pub struct HotkeySpec {
+    pub modifiers: Vec<str>,
+    pub key: str,
+}

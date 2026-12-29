@@ -1,0 +1,427 @@
+namespace phonon.ffi
+
+// u01: libX11 FFI for global hotkeys — connect, keysym lookup, grab/release,
+// event read. Behavioral reference: phonon-dictation/dictate.py (grab_hotkey,
+// grab_paste_latest, x11_worker) and hotkey.py (_KEYS, modifier masks).
+//
+// Ground truth for the C ABI (X11/Xlib.h, verified with a gcc offsetof probe):
+//   sizeof(XEvent) = 192; KeyPress field offsets as laid out below;
+//   ShiftMask=1 LockMask=2 ControlMask=4 Mod1Mask=8 Mod2Mask=16 Mod4Mask=64
+//   AnyModifier=32768 GrabModeAsync=1 KeyPress=2 KeyRelease=3.
+//
+// Skipped on purpose: XSetErrorHandler. A custom error handler needs
+// allow_callbacks in package.blood, which this package does not use.
+// Consequence: asynchronous BadAccess (someone else owns the grab) is NOT
+// detected by x11_grab_key; Xlib's default handler prints "Unable to grab
+// key ..." to stderr. Synchronous failures (NullPointer, BadAccess detected
+// before the request is queued) DO return non-zero from XGrabKey.
+//
+// Environmental finding (2026-12-29, this machine): libX11 here
+// (Ubuntu 2:1.8.7-1ubuntu0.1) ships XGrabKey/XUngrabKey that ALWAYS
+// return 1 (hardcoded), whatever the arguments. The request is still
+// queued, but only reaches the X server on the next flush — x11_grab_key
+// and x11_release_key already call XSync, so the grab/release DOES take
+// effect; only the returned bool is unreliable (always false here).
+// C-parity verified with a gcc probe (same status=1, same server-side
+// behaviour), so this is NOT a marshalling bug. Full evidence + what
+// u07/u11 should do: NOTES-u01.md.
+
+/// X11 event, C layout (192 bytes). Field names and offsets match
+/// XKeyPressedEvent/XKeyReleasedEvent; `type` is the event type
+/// (KeyPress=2, KeyRelease=3), `keycode` and `state` (modifier mask)
+/// matter for hotkeys. The union tail is carried as opaque bytes.
+@repr(C)
+@derive(Copy)
+pub struct XEvent {
+    pub type: i32,
+    pub _pad0: u32,
+    pub serial: u64,
+    pub send_event: i32,
+    pub _pad1: u32,
+    pub display: u64,
+    pub window: u64,
+    pub root: u64,
+    pub subwindow: u64,
+    pub time: u64,
+    pub x: i32,
+    pub y: i32,
+    pub x_root: i32,
+    pub y_root: i32,
+    pub state: u32,
+    pub keycode: u32,
+    pub same_screen: u8,
+    pub _tail: [u8; 103],
+}
+
+/// poll(2) file descriptor entry (8 bytes).
+@repr(C)
+@derive(Copy)
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u16,
+    pub revents: u16,
+}
+
+fn blank_xevent() -> XEvent {
+    return XEvent {
+        type: 0,
+        _pad0: 0,
+        serial: 0,
+        send_event: 0,
+        _pad1: 0,
+        display: 0,
+        window: 0,
+        root: 0,
+        subwindow: 0,
+        time: 0,
+        x: 0,
+        y: 0,
+        x_root: 0,
+        y_root: 0,
+        state: 0,
+        keycode: 0,
+        same_screen: 0,
+        _tail: [0; 103],
+    }
+}
+
+extern service xlib {
+    fn x_open_display(name: Option<std.ffi.CStr>) -> std.ffi.MutPtr<u8> = "XOpenDisplay"
+    fn x_close_display(d: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay"
+    fn x_string_to_keysym(name: std.ffi.CStr) -> u64 = "XStringToKeysym"
+    fn x_keysym_to_keycode(d: std.ffi.MutPtr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode"
+    fn x_grab_key(d: std.ffi.MutPtr<u8>, keycode: i32, modifiers: u32, w: u64,
+                  owner_events: i32, pointer_mode: i32, keyboard_mode: i32) -> i32 = "XGrabKey"
+    fn x_ungrab_key(d: std.ffi.MutPtr<u8>, keycode: i32, modifiers: u32, w: u64) -> i32 = "XUngrabKey"
+    fn x_pending(d: std.ffi.MutPtr<u8>) -> i32 = "XPending"
+    fn x_next_event(d: std.ffi.MutPtr<u8>, mut ev: XEvent) = "XNextEvent"
+    fn x_connection_number(d: std.ffi.MutPtr<u8>) -> i32 = "XConnectionNumber"
+    fn x_default_screen(d: std.ffi.MutPtr<u8>) -> i32 = "XDefaultScreen"
+    fn x_root_window(d: std.ffi.MutPtr<u8>, screen: i32) -> u64 = "XRootWindow"
+    fn x_sync(d: std.ffi.MutPtr<u8>, discard: i32) = "XSync"
+}
+
+// libc helpers, kept separate from the X11 lib so the two are easy to read.
+extern service clib {
+    fn sys_poll(mut fds: PollFd, nfds: u64, timeout: i32) -> i32 = "poll"
+    fn sys_recv(fd: i32, mut buf: [u8], flags: i32) -> i64 = "recv"
+}
+
+/// Connect to the X server named by $DISPLAY. None when the server is
+/// unreachable (no DISPLAY, server down) — the caller's reconnect loop
+/// (dictate.py x11_worker) retries.
+pub fn x11_connect() -> Option<std.ffi.MutPtr<u8>> needs { xlib } {
+    let d = xlib.x_open_display(Option.None)
+    if d.is_null() {
+        return Option.None
+    }
+    return Option.Some(d)
+}
+
+/// Close the connection (for the reconnect loop).
+pub fn x11_close(d: std.ffi.MutPtr<u8>) needs { xlib } {
+    let _ = xlib.x_close_display(d)
+}
+
+/// Flush pending requests to the server (XSync, discard=0).
+pub fn x11_sync(d: std.ffi.MutPtr<u8>) needs { xlib } {
+    xlib.x_sync(d, 0)
+}
+
+/// The root window of the default screen — the window grabs are placed on.
+pub fn x11_root(d: std.ffi.MutPtr<u8>) -> u64 needs { xlib } {
+    let screen = xlib.x_default_screen(d)
+    return xlib.x_root_window(d, screen)
+}
+
+/// The socket file descriptor behind the connection, for poll in
+/// x11_event_read (dictate.py uses XConnectionNumber the same way).
+pub fn x11_connection_number(d: std.ffi.MutPtr<u8>) -> i32 needs { xlib } {
+    return xlib.x_connection_number(d)
+}
+
+/// Modifier name -> X11 mask bit: ctrl=4 (ControlMask), alt=8 (Mod1Mask),
+/// shift=1 (ShiftMask), super=64 (Mod4Mask). None if any name is unknown.
+/// Ported from dictate.py _MODIFIER_MASKS; canonical names come from
+/// hotkey.py MODIFIERS (u07 resolves aliases like "control"/"win").
+pub fn x11_modifier_mask(modifiers: Vec<str>) -> Option<u32> {
+    let mask: u32 = 0
+    for m in modifiers {
+        if m == "ctrl" { mask = mask | 4 }
+        else if m == "alt" { mask = mask | 8 }
+        else if m == "shift" { mask = mask | 1 }
+        else if m == "super" { mask = mask | 64 }
+        else { return Option.None }
+    }
+    return Option.Some(mask)
+}
+
+/// The four lock-state variants of a modifier mask: plain, Caps Lock
+/// (LockMask=2), Num Lock (Mod2Mask=16), both (18). XGrabKey must be
+/// installed for each so the hotkey works with either lock on
+/// (dictate.py grab_hotkey does the same).
+pub fn x11_lock_variants(mask: u32) -> Vec<u32> {
+    return [mask, mask | 2, mask | 16, mask | 18]
+}
+
+/// Canonical key name -> X11 keysym name: the full 32-entry table from
+/// hotkey.py _KEYS. None when the name is not in the table.
+///
+/// NOT here (deliberately): alias resolution (_KEY_ALIASES: "enter" ->
+/// "return", "," -> "comma", ...) and pass-through keys (single alnum
+/// chars, f1-f24). Those live in hotkey.py normalise/split and are u07's
+/// job; hand the RESULT of that resolution to x11_keysym_to_keycode.
+///
+/// Case-sensitivity trap (measured against Xlib): XStringToKeysym is
+/// case-sensitive — "space" works, "F9" works, "f9" does NOT (returns 0).
+/// hotkey.py split() upper-cases multi-char pass-through keys for exactly
+/// this reason; u07 must reuse this table, not re-port it.
+pub fn x11_keysym_name(key: str) -> Option<str> {
+    match key {
+        "space" => Option.Some("space"),
+        "tab" => Option.Some("Tab"),
+        "return" => Option.Some("Return"),
+        "escape" => Option.Some("Escape"),
+        "backspace" => Option.Some("BackSpace"),
+        "delete" => Option.Some("Delete"),
+        "insert" => Option.Some("Insert"),
+        "home" => Option.Some("Home"),
+        "end" => Option.Some("End"),
+        "prior" => Option.Some("Prior"),
+        "next" => Option.Some("Next"),
+        "left" => Option.Some("Left"),
+        "right" => Option.Some("Right"),
+        "up" => Option.Some("Up"),
+        "down" => Option.Some("Down"),
+        "menu" => Option.Some("Menu"),
+        "pause" => Option.Some("Pause"),
+        "print" => Option.Some("Print"),
+        "scroll_lock" => Option.Some("Scroll_Lock"),
+        "caps_lock" => Option.Some("Caps_Lock"),
+        "num_lock" => Option.Some("Num_Lock"),
+        "comma" => Option.Some("comma"),
+        "period" => Option.Some("period"),
+        "slash" => Option.Some("slash"),
+        "semicolon" => Option.Some("semicolon"),
+        "apostrophe" => Option.Some("apostrophe"),
+        "grave" => Option.Some("grave"),
+        "minus" => Option.Some("minus"),
+        "equal" => Option.Some("equal"),
+        "bracketleft" => Option.Some("bracketleft"),
+        "bracketright" => Option.Some("bracketright"),
+        "backslash" => Option.Some("backslash"),
+        _ => Option.None,
+    }
+}
+
+/// Resolve a keysym NAME (X11 keysym database spelling, case-sensitive:
+/// "space", "F9") to its keycode on this display. None when the keysym is
+/// unknown (XStringToKeysym -> 0) or unbound on the keyboard
+/// (XKeysymToKeycode -> 0). Fails std.Malformed only when `name` contains
+/// a NUL byte (CStr conversion), which no real key name does.
+pub fn x11_keysym_to_keycode(d: std.ffi.MutPtr<u8>, name: str) -> Option<u32>
+    needs { xlib } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name)?
+        let ks = xlib.x_string_to_keysym(c)
+        if ks == 0 {
+            return Option.None
+        }
+        let kc = xlib.x_keysym_to_keycode(d, ks)
+        if kc == 0 {
+            return Option.None
+        }
+        return Option.Some(kc.to_u32())
+    }
+}
+
+/// Grab `keycode` on the root window under all four lock variants, with
+/// owner_events=True and GrabModeAsync (dictate.py grab_hotkey). True when
+/// every XGrabKey call returned 0 synchronously. Async BadAccess (another
+/// client owns the grab) is not detectable here — see the header note.
+/// On machines whose libX11 XGrabKey is broken (always returns 1 — see
+/// NOTES-u01.md) this returns false even though the XSync below still
+/// delivers the grab to the server, so the hotkey works but the bool lies.
+pub fn x11_grab_key(d: std.ffi.MutPtr<u8>, keycode: u32, modifiers: u32) -> bool
+    needs { xlib } {
+    let root = x11_root(d)
+    let grabbed = true
+    for m in x11_lock_variants(modifiers) {
+        let status = xlib.x_grab_key(d, keycode.to_i32(), m, root, 1, 1, 1)
+        if status != 0 {
+            grabbed = false
+        }
+    }
+    xlib.x_sync(d, 0)
+    return grabbed
+}
+
+/// Release the grab on `keycode` under AnyModifier (dictate.py grab_hotkey
+/// teardown; AnyModifier = 32768).
+pub fn x11_release_key(d: std.ffi.MutPtr<u8>, keycode: u32) needs { xlib } {
+    let root = x11_root(d)
+    xlib.x_ungrab_key(d, keycode.to_i32(), 32768, root)
+    xlib.x_sync(d, 0)
+}
+
+/// Block until the next X event arrives and return it; None when the
+/// connection died (poll error/hangup/invalid, or EOF on the socket).
+/// Mirrors dictate.py's x11_worker read loop: drain Xlib's queue first
+/// (XPending), else poll the connection fd, then peek one byte (MSG_PEEK)
+/// so a dead server is told apart from a pending event.
+pub fn x11_event_read(d: std.ffi.MutPtr<u8>) -> Option<XEvent> needs { xlib, clib } {
+    let fd = xlib.x_connection_number(d)
+    loop {
+        if xlib.x_pending(d) > 0 {
+            let ev = blank_xevent()
+            xlib.x_next_event(d, mut ev)
+            return Option.Some(ev)
+        }
+        let fds = PollFd { fd: fd, events: 1, revents: 0 }
+        let ready = clib.sys_poll(mut fds, 1, -1)
+        if ready <= 0 {
+            return Option.None
+        }
+        let revents = fds.revents
+        if revents & 8 != 0 {
+            return Option.None // POLLERR
+        }
+        if revents & 16 != 0 {
+            return Option.None // POLLHUP
+        }
+        if revents & 32 != 0 {
+            return Option.None // POLLNVAL
+        }
+        let peek: [u8; 1] = [0]
+        let n = clib.sys_recv(fd, mut peek, 66) // MSG_PEEK | MSG_DONTWAIT
+        if n == 0 {
+            return Option.None // server closed the connection
+        }
+        if n > 0 {
+            let ev = blank_xevent()
+            xlib.x_next_event(d, mut ev)
+            return Option.Some(ev)
+        }
+        // n < 0: EAGAIN/EINTR race, lost the byte to another reader path;
+        // fall through and poll again.
+    }
+}
+
+// ---------------------------------------------------------------- tests
+// Pure tests need no display. The live test runs only with
+// PHONON_X11_LIVE=1 and a real X server.
+
+test "modifier masks match x11 constants" {
+    assert x11_modifier_mask(["ctrl", "alt"]) is .Some(12)
+    assert x11_modifier_mask(["shift"]) is .Some(1)
+    assert x11_modifier_mask(["super"]) is .Some(64)
+    assert x11_modifier_mask(["ctrl", "shift", "super"]) is .Some(69)
+    assert x11_modifier_mask([]) is .Some(0)
+    assert x11_modifier_mask(["ctrl", "nope"]) is .None
+    assert x11_modifier_mask(["CONTROL"]) is .None
+}
+
+test "lock variants cover four lock states" {
+    let v = x11_lock_variants(4)
+    assert v.len() == 4
+    assert v[0] == 4
+    assert v[1] == 6
+    assert v[2] == 20
+    assert v[3] == 22
+}
+
+test "keysym table covers every canonical key" {
+    assert x11_keysym_name("space") is .Some("space")
+    assert x11_keysym_name("tab") is .Some("Tab")
+    assert x11_keysym_name("return") is .Some("Return")
+    assert x11_keysym_name("backspace") is .Some("BackSpace")
+    assert x11_keysym_name("scroll_lock") is .Some("Scroll_Lock")
+    assert x11_keysym_name("caps_lock") is .Some("Caps_Lock")
+    assert x11_keysym_name("num_lock") is .Some("Num_Lock")
+    assert x11_keysym_name("bracketright") is .Some("bracketright")
+    assert x11_keysym_name("backslash") is .Some("backslash")
+    // Pass-through and alias names are NOT in the table (u07's job).
+    assert x11_keysym_name("F9") is .None
+    assert x11_keysym_name("enter") is .None
+    assert x11_keysym_name("nope") is .None
+}
+
+test "xevent matches the c layout size" {
+    assert std.mem.size_of<XEvent>() == 192
+    let ev = blank_xevent()
+    assert ev.type == 0
+    assert ev.keycode == 0
+    assert ev.same_screen == 0
+    assert ev._tail[102] == 0
+}
+
+test "pollfd matches the c layout size" {
+    assert std.mem.size_of<PollFd>() == 8
+}
+
+// ---------------------------------------------------- FFI-gated tests
+// The two tests below provide the local C services (clib / xlib), which
+// `blood check` refuses until package.blood declares the `ffi` capability
+// (edit forbidden for workers). Exact snippet + restore instructions:
+// NOTES-u01.md. Uncomment both once the field is in; everything else in
+// this file is pure and runs everywhere.
+
+// test "poll and recv reject a bad fd" {
+//     provide { clib } {
+//         // fd=-1 is silently skipped by poll(2) (r=0, no revents); an
+//         // out-of-range fd >= 0 gets POLLNVAL (verified in C).
+//         let fds = PollFd { fd: 999999, events: 1, revents: 0 }
+//         let ready = clib.sys_poll(mut fds, 1, 0)
+//         assert ready == 1
+//         assert fds.revents & 32 != 0 // POLLNVAL
+//         let peek: [u8; 1] = [0]
+//         let n = clib.sys_recv(-1, mut peek, 66)
+//         assert n < 0 // EBADF
+//     }
+// }
+
+// Live test: needs a real X server. Uses ctrl+alt+space (mask 12) — never
+// ctrl+space, which the user's own phonon instance may own — and releases
+// the grab immediately. Event injection is deliberately NOT tested here:
+// u11 owns end-to-end and should use XTestFakeKeyEvent (libXtst) or
+// xdotool to synthesize key events.
+// On a machine with broken libX11 XGrabKey (NOTES-u01.md) this reports
+// "grab-failed" with a healthy X server — environmental, C-parity proven.
+//
+// test "live x11 connect grab and release" {
+//     provide { std.sys.SystemEnv, xlib } {
+//         let live = std.os.env("PHONON_X11_LIVE") ?? ""
+//         if live != "1" {
+//             return
+//         }
+//         let outcome = try {
+//             let d = match x11_connect() {
+//                 .Some(disp) => disp,
+//                 .None => std.ffi.MutPtr.null<u8>(),
+//             }
+//             if d.is_null() {
+//                 "no-display"
+//             } else if x11_root(d) == 0 {
+//                 "no-root"
+//             } else {
+//                 let keycode = match x11_keysym_to_keycode(d, "space")? {
+//                     .Some(k) => k,
+//                     .None => 0,
+//                 }
+//                 let grabbed = x11_grab_key(d, keycode, x11_modifier_mask(["ctrl", "alt"]) ?? 0)
+//                 x11_release_key(d, keycode)
+//                 x11_close(d)
+//                 if keycode == 0 {
+//                     "no-keycode"
+//                 } else if grabbed {
+//                     "ok"
+//                 } else {
+//                     "grab-failed"
+//                 }
+//             }
+//         } catch {
+//             std.Malformed { .. } => "malformed"
+//         }
+//         assert outcome == "ok"
+//     }
+// }
