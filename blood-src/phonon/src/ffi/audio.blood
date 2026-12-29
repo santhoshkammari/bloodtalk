@@ -19,9 +19,10 @@ pub struct CaptureHandle {
 }
 
 /// Spawn arecord for live capture at `rate` Hz with `channels` channels and
-/// stream raw S16_LE PCM. Fails with AudioError.MissingTool when arecord is
+/// stream raw S16_LE PCM, from the ALSA device `device` or the default one.
+/// Fails with AudioError.MissingTool when arecord is
 /// not installed, or with std.sys.IoError when the spawn fails.
-pub fn audio_start_capture(rate: u32, channels: u32) -> CaptureHandle
+pub fn audio_start_capture(rate: u32, channels: u32, device: Option<str>) -> CaptureHandle
     needs { std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { AudioError, std.sys.IoError }
 {
@@ -37,12 +38,22 @@ pub fn audio_start_capture(rate: u32, channels: u32) -> CaptureHandle
     std.sys.arg(mut cmd, "$channels")
     std.sys.arg(mut cmd, "-t")
     std.sys.arg(mut cmd, "raw")
+    // Deliver every 25 ms; the default of 125 ms would add to every release.
+    std.sys.arg(mut cmd, "-F")
+    std.sys.arg(mut cmd, "25000")
+    std.sys.arg(mut cmd, "-B")
+    std.sys.arg(mut cmd, "500000")
+    if device is .Some(name) {
+        std.sys.arg(mut cmd, "-D")
+        std.sys.arg(mut cmd, name)
+    }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
         own_group: false,
-        reset_sigpipe: false,
+        // arecord must die with this program, whatever ends it
+        reset_sigpipe: true,
     }
     let child = std.sys.spawn_io(cmd, opts)?
     CaptureHandle { child: child, channels: channels, pending: std.bytes.Bytes.new() }
@@ -133,7 +144,7 @@ test "missing arecord fails with a clear error" {
     // Env.Empty hides PATH: arecord cannot be found, on any machine.
     provide { std.sys.Env.Empty, std.sys.Fs.Empty, std.sys.SystemProcess } {
         let outcome = try {
-            let _h = audio_start_capture(16000, 1)?
+            let _h = audio_start_capture(16000, 1, .None)?
             audio_stop(move _h)?
             "started"
         } catch {

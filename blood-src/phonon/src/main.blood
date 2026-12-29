@@ -1,0 +1,58 @@
+namespace phonon
+
+// phonon-blood: the installed program.
+
+const USAGE: str = "usage: phonon-blood [start | stop | restart | status | run | autostart on|off]"
+
+/// The speech model: installed with the app, or Fermion's own download.
+fn model_directory() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("PHONON_MODEL_DIR") is .Some(dir) { return dir }
+    let own = std.path.join(phonon.modules.data_directory(), "model")
+    if std.sys.Fs.exists(std.path.join(own, "model.fermion")) ?? false { return own }
+    std.path.join(std.sys.home_dir() ?? "",
+        ".cache/fermion/speech/FermionResearch__Phonon-2.5-English/model_phonon25_en_pen2u1125_int6")
+}
+
+fn report(result: (bool, str)) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(result.1)
+    if result.0 { 0 } else { 1 }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+        // A snapshot of the environment, because threads may not call getenv.
+        provide { std.sys.Env.Snapshot } { std.sys.Process.exit(run_command()) }
+    }
+}
+
+fn run_command() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+            phonon.ffi.xlib, phonon.ffi.xdraw, phonon.ffi.clib } {
+    let args = std.os.args()
+    let verb = if args.len() > 0 { args[0].clone() } else { "start" }
+    match verb {
+        "run" => phonon.modules.dictation_run(model_directory()),
+        "start" => report(phonon.modules.engine_start()),
+        "stop" => report(phonon.modules.engine_stop()),
+        "restart" => {
+            let stopped = phonon.modules.engine_stop()
+            report(if stopped.0 { phonon.modules.engine_start() } else { stopped })
+        }
+        "status" => {
+            let (text, code) = match phonon.modules.engine_status() {
+                .Ready => ("running", 0u8),
+                .Starting => ("starting", 0u8),
+                .Failed => (phonon.modules.engine_startup_error() ?? "failed", 1u8),
+                .Stopped => ("stopped", 1u8),
+            }
+            std.sys.Stdio.eprintln(text)
+            code
+        }
+        "autostart" => {
+            let on = args.len() > 1 && args[1] == "on"
+            report(if phonon.modules.autostart_set(on) { (true, if on { "starts at login" } else { "does not start at login" }) }
+                else { (false, "could not change the login entry") })
+        }
+        _ => report((false, USAGE)),
+    }
+}

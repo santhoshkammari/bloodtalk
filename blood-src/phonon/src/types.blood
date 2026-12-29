@@ -37,7 +37,7 @@ pub struct DecodeResult {
 /// Copy is sensible here: a fieldless enum, cheap to copy by value. The
 /// other contract types own Vec<f32>/Vec<WordTiming> buffers, so they are
 /// move-only (Copy would double-free) — deliberately not derived.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub enum EngineState {
     /// Not running.
     Stopped,

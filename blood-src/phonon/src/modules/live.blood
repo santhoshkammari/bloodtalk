@@ -95,6 +95,12 @@ pub fn LiveQueue.feed(mut q: LiveQueue, id: u64, chunk: phonon.types.Chunk) {
     if final_cut is .Some(_) {
         q.recordings[i].session.windows[last].end = .Some(final_end)
         q.recordings[i].session.windows[last].wanted = .Some(final_end)
+        // 30 s without a long pause: the cut goes back to the quietest spot,
+        // which may lie before text already decoded. Decode the window again
+        // up to the cut, or the next window would repeat that text.
+        if q.recordings[i].session.windows[last].covered > final_end {
+            q.recordings[i].session.windows[last].covered = q.recordings[i].session.windows[last].start
+        }
         q.recordings[i].session.windows.push(Window.new(final_end))
     } else if fine_cut is .Some(_) && fine_end > q.recordings[i].session.windows[last].start {
         q.recordings[i].session.windows[last].wanted = .Some(fine_end)
@@ -181,6 +187,8 @@ priv fn wanted_job(mut r: Recording) -> Option<LiveJob> {
 /// Put the text of a job in its window.
 pub fn LiveQueue.apply(mut q: LiveQueue, job: LiveJob, decoded: phonon.types.DecodeResult) {
     let .Some(i) = q.find(job.id) else { return }
+    // The window was cut short while this ran; its new end is still wanted.
+    if q.recordings[i].session.windows[job.window].end is .Some(end) && job.end > end { return }
     let text = std.text.trim(decoded.text.clone())
     let shift = job.start * 1000 / SR
     let words: Vec<phonon.types.WordTiming> = Vec.new()
@@ -231,10 +239,9 @@ priv fn joined(a: str, b: str) -> str {
 
 // ---------------------------------------------------------- audio on disk
 
-/// Where recordings are kept until their transcript is saved. Not the Python
-/// app's folder: a file there may be a recording it is still making.
+/// Where recordings are kept until their transcript is saved.
 pub fn audio_directory() -> str needs { std.sys.Env } {
-    "${data_directory()}/audio-blood"
+    "${data_directory()}/audio"
 }
 
 /// Create an empty owner-only recording file and return its path.
@@ -316,6 +323,43 @@ test "release decodes only the rest and splices it by word times" {
     let .Complete { recording } = q.next() else { assert false; return }
     std.test.assert_eq("text", recording.session.text(), "one two three four")
     assert q.next() is .Idle
+}
+
+test "a forced cut before decoded text decodes the window again" {
+    let q = LiveQueue.new(1.0, 0.3)
+    let id = q.start(.None, false)
+    // Quietest spot at 16 s, a short pause at 28 s, no long pause by 30 s.
+    feed_level(mut q, id, 160, 0.5)
+    feed_level(mut q, id, 1, 0.0)
+    feed_level(mut q, id, 119, 0.5)
+    feed_level(mut q, id, 3, 0.05)
+    let .Decode { job, audio: _ } = q.next() else { assert false; return }
+    assert job.end == 452800
+    q.apply(job, said("one two three", [100, 15000, 27000]))
+    feed_level(mut q, id, 17, 0.5)
+    let .Decode { job, audio: _ } = q.next() else { assert false; return }
+    assert job.window == 0 && job.start == 0 && job.end == 257600
+    q.apply(job, said("one two", [100, 15000]))
+    let _ = q.finish(id, 0.3)
+    let .Decode { job, audio: _ } = q.next() else { assert false; return }
+    assert job.window == 1 && job.start == 257600 && job.end == 480000
+    q.apply(job, said("three", [10900]))
+    let .Complete { recording } = q.next() else { assert false; return }
+    std.test.assert_eq("text", recording.session.text(), "one two three")
+}
+
+test "a decode that ends past a forced cut is dropped" {
+    let q = LiveQueue.new(1.0, 0.3)
+    let id = q.start(.None, false)
+    feed_level(mut q, id, 160, 0.5)
+    feed_level(mut q, id, 1, 0.0)
+    feed_level(mut q, id, 119, 0.5)
+    feed_level(mut q, id, 3, 0.05)
+    let .Decode { job: late, audio: _ } = q.next() else { assert false; return }
+    feed_level(mut q, id, 17, 0.5)
+    q.apply(late, said("one two three", [100, 15000, 27000]))
+    let .Decode { job, audio: _ } = q.next() else { assert false; return }
+    assert job.window == 0 && job.start == 0 && job.end == 257600
 }
 
 test "recordings complete in order and recovered ones wait" {

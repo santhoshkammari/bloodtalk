@@ -1,8 +1,7 @@
 namespace phonon.modules
 
 // u07: app settings — port of phonon-dictation/app_settings.py.
-// The app only chooses how the engine is launched; the struct mirrors
-// AppSettings and converts to EngineLaunch for the engine module.
+// The window writes them; the engine reads them when it starts.
 // Stored as a small JSON file under the XDG config directory.
 //
 // Deviations from the reference, all deliberate:
@@ -11,8 +10,7 @@ namespace phonon.modules
 // - load does not coerce numeric strings to floats (Python float("0.4")
 //   works); std.json.as_f64 rejects strings, so such a field keeps its
 //   default. Pathological input only.
-// - device: Python int() also accepts "5" and booleans; as_i64 is strict
-//   (rejects strings, bools and floats), so those keep the default (None).
+// - device is the name arecord uses, not a sounddevice index.
 // - JSON output keeps non-ASCII text as UTF-8 instead of Python's
 //   \uXXXX escaping; control bytes < 0x20 are escaped as \u00XX.
 
@@ -25,8 +23,8 @@ pub struct AppSettings {
     pub fine_pause_sec: f64,
     pub insert: str,
     pub hud: bool,
-    /// None = system default audio device.
-    pub device: Option<i64>,
+    /// An ALSA device name such as plughw:1,0; None = the system default.
+    pub device: Option<str>,
     /// Any single key plus modifiers, e.g. ctrl+space.
     pub hotkey: str,
 }
@@ -47,13 +45,13 @@ pub fn settings_default() -> AppSettings {
 
 // ---------------------------------------------------------------- paths
 
-/// $XDG_CONFIG_HOME/phonon-dictation (or ~/.config/phonon-dictation).
+/// $XDG_CONFIG_HOME/phonon-blood (or ~/.config/phonon-blood).
 /// Python: config_directory().
 pub fn settings_config_directory() -> str needs { std.sys.Env } {
     let home = std.sys.home_dir() ?? ""
     let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME")
         ?? std.path.join(home, ".config")
-    std.path.join(base, "phonon-dictation")
+    std.path.join(base, "phonon-blood")
 }
 
 /// Python: settings_path().
@@ -121,9 +119,9 @@ priv fn settings_from_json(text: str) -> AppSettings fails { std.json.Bad } {
             st.hud = n == 1
         }
     }
-    let device: Option<i64> = try { .Some(doc.field("device")?.as_i64()?) } catch { std.json.Bad { .. } => .None }
-    if device is .Some(n) {
-        st.device = if n >= 0 { .Some(n) } else { .None }
+    let device: Option<str> = try { .Some(doc.field("device")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if device is .Some(name) {
+        st.device = if name.len() > 0 { .Some(name.clone()) } else { .None }
     }
     if settings_str_field(doc, "hotkey") is .Some(h) {
         st.hotkey = try { hotkey_normalise(h)? } catch { _ => HOTKEY_DEFAULT }
@@ -198,9 +196,10 @@ priv fn settings_to_json(st: AppSettings) -> str {
     s.push(",\n")
     s.push("  \"device\": ")
     match st.device {
-        .Some(n) => {
-            s.push(std.text.show(n))
-            s.push(",\n")
+        .Some(name) => {
+            s.push("\"")
+            s.push(settings_json_escape(name))
+            s.push("\",\n")
         }
         .None => s.push("null,\n"),
     }
@@ -224,23 +223,6 @@ pub fn settings_save(st: AppSettings, path: Option<str>) -> str needs { std.sys.
     target
 }
 
-// ---------------------------------------------------------------- conversion
-
-/// AppSettings -> EngineLaunch: identical fields (engine_control.py /
-/// dictate.py accept exactly these). Lives here, not in engine.blood.
-pub fn settings_to_launch(st: AppSettings) -> EngineLaunch {
-    EngineLaunch {
-        model: st.model.clone(),
-        tap_sec: st.tap_sec,
-        pause_sec: st.pause_sec,
-        fine_pause_sec: st.fine_pause_sec,
-        insert: st.insert.clone(),
-        hud: st.hud,
-        device: st.device,
-        hotkey: st.hotkey.clone(),
-    }
-}
-
 // ----------------------------------------------------------------- tests
 // Pure logic + MemFs/Env test layers only; no real files are touched.
 
@@ -260,9 +242,9 @@ test "round trip on disk" {
     provide { std.sys.Host } {
         let dir = "/tmp/phonon-settings-${std.sys.Clock.wall().ns}"
         defer { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () } }
-        std.sys.Fs.make_dir_all("${dir}/phonon-dictation")?
+        std.sys.Fs.make_dir_all("${dir}/phonon-blood")?
         // a leftover from a crash must not block saving
-        std.sys.Fs.write("${dir}/phonon-dictation/app.json.tmp", std.bytes.of_str("junk"))?
+        std.sys.Fs.write("${dir}/phonon-blood/app.json.tmp", std.bytes.of_str("junk"))?
         let st = AppSettings {
             model: "cohere-transcribe-2.0-nano",
             tap_sec: 0.7,
@@ -270,11 +252,11 @@ test "round trip on disk" {
             fine_pause_sec: 0.45,
             insert: "type",
             hud: false,
-            device: .Some(3),
+            device: .Some("plughw:1,0"),
             hotkey: "ctrl+space",
         }
-        let path = settings_save(st, .Some("${dir}/phonon-dictation/app.json"))?
-        assert path == "${dir}/phonon-dictation/app.json"
+        let path = settings_save(st, .Some("${dir}/phonon-blood/app.json"))?
+        assert path == "${dir}/phonon-blood/app.json"
         let back = settings_load(.Some(path.clone()))
         assert back.model == st.model
         assert back.tap_sec == st.tap_sec
@@ -286,7 +268,7 @@ test "round trip on disk" {
         assert back.hotkey == st.hotkey
         assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
         // no temp file left behind
-        assert !std.sys.Fs.exists("${dir}/phonon-dictation/app.json.tmp")?
+        assert !std.sys.Fs.exists("${dir}/phonon-blood/app.json.tmp")?
     }
 }
 
@@ -347,15 +329,15 @@ test "hud accepts bool and int zero or one" {
     }
 }
 
-test "device negative or absent means none" {
+test "device empty or absent means none" {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         std.sys.Fs.make_dir_all("/cfg")?
-        std.sys.Fs.write("/cfg/dev.json", std.bytes.of_str("{\"device\": -3}"))?
+        std.sys.Fs.write("/cfg/dev.json", std.bytes.of_str("{\"device\": \"\"}"))?
         assert settings_load(.Some("/cfg/dev.json")).device is .None
         std.sys.Fs.write("/cfg/dev2.json", std.bytes.of_str("{\"device\": null}"))?
         assert settings_load(.Some("/cfg/dev2.json")).device is .None
-        std.sys.Fs.write("/cfg/dev3.json", std.bytes.of_str("{\"device\": 7}"))?
-        assert settings_load(.Some("/cfg/dev3.json")).device == .Some(7)
+        std.sys.Fs.write("/cfg/dev3.json", std.bytes.of_str("{\"device\": \"hw:2\"}"))?
+        assert settings_load(.Some("/cfg/dev3.json")).device == .Some("hw:2")
     }
 }
 
@@ -382,31 +364,9 @@ test "strings are escaped in json" {
     assert text.contains("\"a\\\"b\\\\c\\u000ad\"")
 }
 
-test "launch conversion copies every field" {
-    let st = AppSettings {
-        model: "cohere-transcribe-2.0-nano",
-        tap_sec: 0.9,
-        pause_sec: 3.0,
-        fine_pause_sec: 0.8,
-        insert: "type",
-        hud: false,
-        device: .Some(1),
-        hotkey: "f9",
-    }
-    let launch = settings_to_launch(st)
-    assert launch.model == "cohere-transcribe-2.0-nano"
-    assert launch.tap_sec == 0.9
-    assert launch.pause_sec == 3.0
-    assert launch.fine_pause_sec == 0.8
-    assert launch.insert == "type"
-    assert !launch.hud
-    assert launch.device == .Some(1)
-    assert launch.hotkey == "f9"
-}
-
 test "config path honours xdg env" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdg")
-        assert settings_path() == "/tmp/xdg/phonon-dictation/app.json"
+        assert settings_path() == "/tmp/xdg/phonon-blood/app.json"
     }
 }

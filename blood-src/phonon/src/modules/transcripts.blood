@@ -17,10 +17,10 @@ pub fn Transcript.words(t: Transcript) -> u64 {
     std.text.split_whitespace(t.text).len()
 }
 
-/// `$XDG_DATA_HOME/phonon-dictation`, or the same under ~/.local/share.
+/// `$XDG_DATA_HOME/phonon-blood`, or the same under ~/.local/share.
 pub fn data_directory() -> str needs { std.sys.Env } {
     let shared = std.path.join(std.sys.Env.var("HOME") ?? "", ".local/share")
-    std.path.join(std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? shared, "phonon-dictation")
+    std.path.join(std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? shared, "phonon-blood")
 }
 
 pub fn transcript_directory() -> str needs { std.sys.Env } {

@@ -1,764 +1,170 @@
 namespace phonon.modules
 
-// u04: engine control — port of phonon-dictation/engine_control.py.
-// Manages the speech-engine subprocess through the repo's own start.sh/stop.sh.
-// State lives in the same cache files start.sh uses (~/.cache/phonon-dictation).
+// Engine control: the dictation engine is this same program started as
+// `phonon-blood run` in the background. Its process id and log live in
+// ~/.cache/phonon-blood. It reads its options from the settings file.
 
-/// Engine launch options, mirroring app_settings.AppSettings fields that
-/// dictate.py understands (app_settings.py engine_args).
-/// TODO(u04): local until the settings module (u07) owns the canonical struct;
-/// fields match AppSettings exactly, so switching later is a type rename.
-pub struct EngineLaunch {
-    pub model: str,
-    pub tap_sec: f64,
-    pub pause_sec: f64,
-    pub fine_pause_sec: f64,
-    pub insert: str,
-    pub hud: bool,
-    pub device: Option<i64>,
-    pub hotkey: str,
+pub fn cache_directory() -> str needs { std.sys.Env } {
+    let home = std.path.join(std.sys.home_dir() ?? "", ".cache")
+    std.path.join(std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? home, "phonon-blood")
 }
 
-// ---------------------------------------------------------------- paths
+pub fn engine_pid_path() -> str needs { std.sys.Env } { std.path.join(cache_directory(), "engine.pid") }
 
-/// ~/.cache/phonon-dictation (or $XDG_CACHE_HOME/phonon-dictation).
-priv fn cache_directory() -> str needs { std.sys.Env } {
-    let home = std.sys.home_dir() ?? ""
-    let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${home}/.cache"
-    std.path.join(base, "phonon-dictation")
+pub fn engine_log_path() -> str needs { std.sys.Env } { std.path.join(cache_directory(), "dictation.log") }
+
+pub fn autostart_path() -> str needs { std.sys.Env } {
+    let home = std.path.join(std.sys.home_dir() ?? "", ".config")
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? home
+    std.path.join(config, "autostart/phonon-blood.desktop")
 }
 
-priv fn pid_path() -> str needs { std.sys.Env } {
-    std.path.join(cache_directory(), "engine.pid")
+/// True when the process is `.../phonon-blood run`, so a process id reused by
+/// some other program is never taken for the engine, or stopped.
+priv fn is_engine(pid: u64) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("/proc/$pid/cmdline")? } catch { std.sys.IoError { .. } => Vec.new() }
+    let words = std.text.from_utf8_lossy(raw.view_of()).split("\0")
+    words.len() >= 2 && (words[0] == "phonon-blood" || words[0].ends_with("/phonon-blood")) && words[1] == "run"
 }
 
-priv fn log_path() -> str needs { std.sys.Env } {
-    std.path.join(cache_directory(), "dictation.log")
-}
-
-/// $XDG_CONFIG_HOME/autostart/phonon-dictation.desktop (or ~/.config/...).
-priv fn autostart_path() -> str needs { std.sys.Env } {
-    let home = std.sys.home_dir() ?? ""
-    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home}/.config"
-    std.path.join(std.path.join(config, "autostart"), "phonon-dictation.desktop")
-}
-
-// ------------------------------------------------------------ pid logic
-
-/// Contents of the pid file, if it parses. Python: int(text.strip()) or None.
-priv fn read_pid_file() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
-    let r: Option<u64> = try {
-        let t = std.sys.Fs.read_text(pid_path())?
-        let p = std.num.parse_u64(t.trim())?
-        std.Option.Some(p)
+/// The process id of the running engine.
+pub fn engine_running_pid() -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let pid: Option<u64> = try {
+        .Some(std.num.parse_u64(std.text.trim(std.sys.Fs.read_text(engine_pid_path())?))?)
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => .None
     }
-    r
+    if pid is .Some(p) && is_engine(p) { pid } else { .None }
 }
 
-/// /proc/<pid>/cmdline with NUL bytes turned into spaces, "" when unreadable.
-/// Python: read_bytes().replace(b"\0", b" ").decode(errors="replace").
-/// A NUL byte never occurs inside a UTF-8 multi-byte sequence, so replacing
-/// after lossy decoding is equivalent to replacing before it.
-priv fn cmdline_of(pid: u64) -> str needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read("/proc/${pid}/cmdline")? } catch { std.sys.IoError { .. } => Vec.new() }
-    std.text.replace_ascii_byte(std.text.from_utf8_lossy(raw.view_of()), 0, 32)
+/// Called by the engine itself. Fails when the file cannot be written.
+pub fn engine_claim() needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    private_directory(cache_directory())?
+    private_write(engine_pid_path(), "${engine_pid_path()}.tmp", std.bytes.of_str("${std.sys.Process.pid()}\n"))?
 }
 
-/// The resolved path of the repo's dictate.py — what the engine cmdline must contain.
-priv fn engine_script_path(repo_dir: str) -> str needs { std.sys.Fs } {
-    let joined = std.path.join(repo_dir, "dictate.py")
-    try { std.path.resolve(joined)? } catch { std.sys.IoError { .. } => std.path.normalize(joined) }
+pub fn engine_status() -> phonon.types.EngineState needs { std.sys.Env, std.sys.Fs } {
+    if engine_running_pid().is_none() { return if engine_startup_error().is_some() { .Failed } else { .Stopped } }
+    if engine_tail_log(4000).contains("ready: ") { .Ready } else { .Starting }
 }
 
-/// Stale-pid check: the pid is alive AND its cmdline is really our engine.
-priv fn is_engine_pid(pid: u64, repo_dir: str) -> bool needs { std.sys.Fs } {
-    cmdline_of(pid).contains(engine_script_path(repo_dir))
-}
-
-/// Find the engine when it was started without a pid file (manual run).
-/// Python: _find_engine — first numeric /proc entry whose cmdline matches.
-priv fn find_engine(repo_dir: str) -> Option<u64> needs { std.sys.Fs } {
-    let expected = engine_script_path(repo_dir)
-    let entries = std.sys.Fs.list("/proc") ?? Vec.new()
-    for e in entries {
-        let name = e.name.clone()
-        let parsed: Option<u64> = try {
-            let p = std.num.parse_u64(name)?
-            std.Option.Some(p)
-        } catch {
-            std.Malformed { .. } | std.Overflow { .. } => .None
-        }
-        if parsed is Some(pid) {
-            if cmdline_of(pid).contains(expected) {
-                return std.Option.Some(pid)
-            }
-        }
-    }
-    .None
-}
-
-/// The pid of the running engine: pid file first, then a /proc scan.
-pub fn engine_running_pid(repo_dir: str) -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
-    let pid = read_pid_file()
-    if pid is Some(p) && is_engine_pid(p, repo_dir) {
-        return pid
-    }
-    find_engine(repo_dir)
-}
-
-// ---------------------------------------------------------------- state
-
-/// Lifecycle state: no pid → Stopped; pid + the engine's last words were a
-/// hotkey error → Failed; pid + ready line in the log → Ready; else Starting.
-pub fn engine_status(repo_dir: str) -> phonon.types.EngineState needs { std.sys.Env, std.sys.Fs } {
-    if engine_running_pid(repo_dir) is .None {
-        return .Stopped
-    }
-    if engine_startup_error() is .Some(_) {
-        return .Failed
-    }
-    if engine_is_ready() {
-        return .Ready
-    }
-    .Starting
-}
-
-/// True once the engine printed its ready line; loading takes ~45 s.
-pub fn engine_is_ready() -> bool needs { std.sys.Env, std.sys.Fs } {
-    engine_tail_log(20).contains("ready:")
-}
-
-/// The engine's own last words when it could not take the shortcut: the last
-/// log line (newest first in Python) starting with "cannot grab" or
-/// "cannot use hotkey", ANSI-stripped and trimmed. None when there is none.
+/// Why the last start failed, in the engine's own words.
 pub fn engine_startup_error() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let hits = Vec.new()
-    for line in engine_tail_log(120).lines() {
-        let l = strip_ansi(line).trim()
-        if l.starts_with("cannot grab") || l.starts_with("cannot use hotkey") {
-            hits.push(l)
-        }
+    let found: Option<str> = .None
+    for line in engine_tail_log(40).lines() {
+        if line.starts_with("cannot ") { found = .Some(line.clone()) }
     }
-    let n = hits.len()
-    if n == 0 {
-        return .None
-    }
-    std.Option.Some(hits.get(n - 1) ?? "")
+    found
 }
 
-// ---------------------------------------------------------------- log
-
-/// Last `lines` lines of the engine log, read from the tail 96 KiB window.
-/// "" when the log is missing or unreadable. Python: tail_log.
-pub fn engine_tail_log(lines: u32) -> str needs { std.sys.Env, std.sys.Fs } {
-    let path = log_path()
-    let size = try { std.sys.Fs.lstat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
-    let at = if size > 98_304u64 { size - 98_304u64 } else { 0u64 }
-    let data = try {
-        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.read_exact_at(fd, at, size - at)?
-    } catch { std.sys.IoError { .. } => Vec.new() }
-    let text = std.text.from_utf8_lossy(data.view_of())
-    let ls = text.lines()
-    let n = ls.len()
-    let want = lines.to_u64()
-    let start = if n > want { n - want } else { 0u64 }
+/// The last `lines` lines of the log, from its last 96 KiB; "" without a log.
+pub fn engine_tail_log(lines: u64) -> str needs { std.sys.Env, std.sys.Fs } {
+    let data = try { std.sys.Fs.read(engine_log_path())? } catch { std.sys.IoError { .. } => Vec.new() }
+    let from = if data.len() > 98304 { data.len() - 98304 } else { 0 }
+    let all = std.text.from_utf8_lossy(data.view_of()[from..data.len()]).lines()
     let out = ""
-    let kept = 0u64
-    let i = 0u64
-    for l in ls {
-        i = i + 1
-        if i > start {
-            if kept > 0 {
-                out.push("\n")
-            }
-            out.push(l.clone())
-            kept = kept + 1
-        }
+    for i in (if all.len() > lines { all.len() - lines } else { 0 })..all.len() {
+        if out.len() > 0 { out.push("\n") }
+        out.push(all[i])
     }
     out
 }
 
-// ------------------------------------------------------------ arg building
-
-/// Python %g for the 0.1–5.0 settings range: show(f64) then drop a trailing
-/// ".0". show is shortest-round-trip vs %g's 6 significant digits — the engine
-/// parses both the same way, so there is no behavioral difference.
-priv fn fmt_g(v: f64) -> str {
-    let s = std.text.show(v)
-    if s.ends_with(".0") {
-        s[..s.len() - 2].clone()
-    } else {
-        s
-    }
-}
-
-/// The dictate.py flags for these settings, in engine_args() order.
-pub fn engine_launch_args(launch: EngineLaunch) -> Vec<str> {
-    let args = Vec.new()
-    args.push("--model")
-    args.push(launch.model.clone())
-    args.push("--tap-sec")
-    args.push(fmt_g(launch.tap_sec))
-    args.push("--pause-sec")
-    args.push(fmt_g(launch.pause_sec))
-    args.push("--fine-pause-sec")
-    args.push(fmt_g(launch.fine_pause_sec))
-    args.push("--insert")
-    args.push(launch.insert.clone())
-    args.push("--hotkey")
-    args.push(launch.hotkey.clone())
-    if !launch.hud {
-        args.push("--no-hud")
-    }
-    if launch.device is Some(d) {
-        args.push("--device")
-        args.push(std.text.show(d))
-    }
-    args
-}
-// --------------------------------------------------------------- actions
-
-/// Run a launcher script and map the result to (ok, message), matching
-/// engine_control.py _run: exists check, PHONON_PYTHON env, cwd=repo, 20 s
-/// timeout, last line of stderr-or-stdout on nonzero exit.
-priv fn run_action(program: str, args: Vec<str>, verb: str, repo_dir: str, python: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !(std.sys.Fs.exists(program) ?? false) {
-        return (false, "missing launcher: ${program}")
-    }
-    let envs = Vec.new()
-    for (k, v) in std.sys.Env.vars() {
-        envs.push("${k}=${v}")
-    }
-    envs.push("PHONON_PYTHON=${python}")
-    let cmd = std.sys.command(program)
-    for a in args {
-        std.sys.arg(mut cmd, a)
-    }
-    cmd.env = std.Option.Some(envs)
-    std.sys.in_dir(mut cmd, repo_dir)
-    std.sys.timeout(mut cmd, 20_000_000_000)
-    let out = try { std.sys.Process.run(cmd)?; (true, "") } catch {
-        std.sys.IoError { .. } => (false, "could not run ${program}: io error"),
-        std.sys.Nonzero { output } => (false, nonzero_message(output)),
-    }
-    if out.0 {
-        (true, "engine ${verb}")
-    } else {
-        out
-    }
-}
-
-/// Python: (stderr or stdout or "").strip().splitlines()[-1], else
-/// "engine action failed (exit N)". IoError fields are private, so the
-/// "could not run" message cannot carry the OS detail the Python version does.
-priv fn nonzero_message(output: std.sys.Output) -> str {
-    let src = if output.stderr.len() > 0 { output.stderr.clone() } else { output.stdout.clone() }
-    let stripped = src.trim()
-    if stripped.len() == 0 {
-        return exit_code_message(output.status)
-    }
-    let ls = stripped.lines()
-    let last = ""
-    let seen = false
-    for l in ls {
-        last = l.clone()
-        seen = true
-    }
-    if seen {
-        last
-    } else {
-        exit_code_message(output.status)
-    }
-}
-
-priv fn exit_code_message(status: std.sys.Exit) -> str {
-    match status {
-        std.sys.Exit.Code { code: c } => "engine action failed (exit ${c})",
-        std.sys.Exit.Signal { number: n } => {
-            let neg = 0 - n.to_i64()
-            "engine action failed (exit ${neg})"
+/// Start the engine in the background, with a fresh log.
+pub fn engine_start() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if engine_running_pid().is_some() { return (true, "engine is already running") }
+    try {
+        private_directory(cache_directory())?
+        let log = engine_log_path()
+        private_write(log, "${log}.tmp", std.bytes.of_str(""))?
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        std.sys.arg(mut cmd, "run")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log.clone(), append: true },
+            stderr: std.sys.Stream.File { path: log.clone(), append: true },
+            own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        match std.sys.IoChild.detach(move child) {
+            .Ok { value: _ } => (),
+            .Err { error: std.sys.IoDetachError { child: left, error: _ } } => left.abort(),
         }
-        std.sys.Exit.Unknown => "engine action failed (exit unknown)",
-    }
+        (true, "engine started")
+    } catch { std.sys.IoError { .. } => (false, "could not start the engine") }
 }
 
-priv fn remove_pid_file() needs { std.sys.Env, std.sys.Fs } {
-    try { std.sys.Fs.remove(pid_path())? } catch { std.sys.IoError { .. } => () }
-}
-
-/// start.sh returns as soon as it signals the engine; wait (10 s max) for the
-/// process to really exit, otherwise a restart looks at a dying engine.
-/// Python: _wait_for_exit.
-priv fn wait_for_exit(pid: u64, repo_dir: str) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
-    let i = 0u64
-    while i < 100 {
-        let alive = std.sys.Fs.exists("/proc/${pid}") ?? false
-        if !alive && (engine_running_pid(repo_dir) is .None) {
-            return
+/// Stop the engine and wait up to 5 s for it to be gone.
+pub fn engine_stop() -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(pid) = engine_running_pid() else { return (true, "engine is already stopped") }
+    try { std.sys.Process.kill(pid, 15)? } catch { std.os.Errno { .. } => return (false, "could not stop the engine") }
+    for _ in 0..100 {
+        if !is_engine(pid) {
+            try { std.sys.Fs.remove(engine_pid_path())? } catch { std.sys.IoError { .. } => () }
+            return (true, "engine stopped")
         }
-        let slept = try { std.tasks.sleep(std.time.millis(100))?; 1u64 } catch { std.tasks.Cancelled { .. } => 0u64 }
-        if slept == 0 {
-            return
-        }
-        i = i + 1
+        std.sys.Clock.sleep(std.time.millis(50))
     }
+    (false, "the engine did not stop")
 }
 
-/// Start the engine if it is not up. Python: EngineController.start.
-pub fn engine_start(repo_dir: str, python: str, launch: EngineLaunch) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if engine_running_pid(repo_dir) is .Some(_) {
-        return (true, "engine is already running")
-    }
-    let script = std.path.join(repo_dir, "start.sh")
-    // Python: command = [start.sh, "start", *engine_args()]
-    let args = Vec.new()
-    args.push("start")
-    for a in engine_launch_args(launch) {
-        args.push(a.clone())
-    }
-    run_action(script, args, "started", repo_dir, python)
+/// A path as one word of a .desktop Exec line.
+priv fn desktop_quote(path: str) -> str {
+    "\"${path.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("%", "%%")}\""
 }
 
-/// Stop the engine. Python: EngineController.stop.
-pub fn engine_stop(repo_dir: str, python: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let pid = engine_running_pid(repo_dir)
-    if pid is .None {
-        remove_pid_file()
-        return (true, "engine is already stopped")
-    }
-    let script = std.path.join(repo_dir, "stop.sh")
-    let r = run_action(script, Vec.new(), "stopped", repo_dir, python)
-    if !r.0 {
-        return (false, r.1)
-    }
-    remove_pid_file()
-    if pid is Some(p) {
-        wait_for_exit(p, repo_dir)
-    }
-    (true, r.1)
-}
-
-/// Restart: stop first (only when running), then start. Python: restart.
-pub fn engine_restart(repo_dir: str, python: str, launch: EngineLaunch) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    if engine_running_pid(repo_dir) is .Some(_) {
-        let r = engine_stop(repo_dir, python)
-        if !r.0 {
-            return (false, r.1)
-        }
-    }
-    engine_start(repo_dir, python, launch)
-}
-
-// ------------------------------------------------------------- autostart
-
-/// Remove ANSI color escapes (ESC [ <digits/semicolons> m) from a line.
-/// Python: _ANSI_PATTERN.sub("", line).
-priv fn strip_ansi(s: str) -> str {
-    let out = ""
-    let pos = 0u64
-    let n = s.len()
-    while pos < n {
-        let esc_at = std.text.find_byte_from(s, pos, { c => c == 27 })
-        if esc_at is Some(i) {
-            out.push(s[pos..i].clone())
-            if ansi_seq_end(s, i) is Some(e) {
-                pos = e
-            } else {
-                out.push(s[i..i + 1].clone())
-                pos = i + 1
-            }
-        } else {
-            out.push(s[pos..n].clone())
-            pos = n
-        }
-    }
-    out
-}
-
-/// Index just past the "ESC [ [0-9;]* m" sequence at `esc`, or None when the
-/// bytes there are not such a sequence.
-priv fn ansi_seq_end(s: str, esc: u64) -> Option<u64> {
-    let n = s.len()
-    if esc + 1 >= n {
-        return .None
-    }
-    if s.byte(esc + 1) != 91 {
-        return .None
-    }
-    let k = esc + 2
-    let stopped = false
-    let mut_k = k
-    while mut_k < n && !stopped {
-        let c = s.byte(mut_k)
-        if (c >= 48 && c <= 57) || c == 59 {
-            mut_k = mut_k + 1
-        } else {
-            stopped = true
-        }
-    }
-    if mut_k < n && s.byte(mut_k) == 109 {
-        return std.Option.Some(mut_k + 1)
-    }
-    .None
-}
-
-/// Quote one word for a .desktop Exec line. Python: _desktop_quote — bare
-/// when non-empty and free of ' \t\n"\\$', else escape \ " $ and wrap in
-/// quotes; empty becomes "".
-priv fn desktop_quote(value: str) -> str {
-    let dirty = value.contains(" ") || value.contains("\t") || value.contains("\n") || value.contains("\"") || value.contains("\\") || value.contains("$$")
-    if value.len() > 0 && !dirty {
-        return value.clone()
-    }
-    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$")
-    "\"${escaped}\""
-}
-
-priv fn try_mkdir(dir: str) needs { std.sys.Fs } {
-    try { std.sys.Fs.create_dir(dir)? } catch { std.sys.IoError { .. } => () }
-}
-
-/// mkdir -p: create every leading component, then the path itself.
-priv fn ensure_dir_tree(path: str) -> bool needs { std.sys.Fs } {
-    let n = path.len()
-    let i = 0u64
-    while i < n {
-        let slash = std.text.find_byte_from(path, i, { c => c == 47 })
-        if slash is Some(j) {
-            let prefix = path[0..j].clone()
-            if prefix.len() > 0 {
-                try_mkdir(prefix)
-            }
-            i = j + 1
-        } else {
-            i = n
-        }
-    }
-    try_mkdir(path)
-    std.sys.Fs.exists(path) ?? false
-}
-
-/// Write the autostart .desktop file (exact 8-line body of
-/// engine_control.py write_autostart). hotkey_label is the display label of
-/// the hotkey (u07's hotkey.label), passed in to keep this module independent.
-/// Deviation: Python chmods the file 0600 afterwards; Blood's public Fs API
-/// has no chmod (fchmod needs Libc, which test hosts lack), so the file keeps
-/// the default umask permissions.
-pub fn engine_autostart_write(repo_dir: str, python: str, launch: EngineLaunch, hotkey_label: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
+/// Start the engine at login, or stop doing so.
+pub fn autostart_set(on: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let path = autostart_path()
-    let dir = std.path.parent(path) ?? ""
-    if dir.len() > 0 && !ensure_dir_tree(dir) {
-        return (false, "could not create autostart directory")
-    }
-    let arguments = quoted_join(engine_launch_args(launch))
-    let executable = desktop_quote(python)
-    let start_script = desktop_quote(std.path.join(repo_dir, "start.sh"))
-    let content = "[Desktop Entry]\nType=Application\nName=Phonon Dictation\nComment=Local push-to-talk dictation (hold ${hotkey_label})\nExec=env PHONON_PYTHON=${executable} ${start_script} start ${arguments}\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
-    let written = try { std.sys.write_text(path, content)?; 1u64 } catch { std.sys.IoError { .. } => 0u64 }
-    if written == 0 {
-        return (false, "could not write autostart file")
-    }
-    (true, "autostart written")
-}
-
-priv fn quoted_join(parts: Vec<str>) -> str {
-    let out = ""
-    let first = true
-    for p in parts {
-        if !first {
-            out.push(" ")
+    try {
+        if !on {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            return true
         }
-        out.push(desktop_quote(p))
-        first = false
-    }
-    out
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let exec = desktop_quote(std.sys.Process.self_path()?)
+        std.sys.Fs.write(path, std.bytes.of_str("[Desktop Entry]\nType=Application\nName=Phonon Blood\nComment=Local push-to-talk dictation\nExec=$exec start\nIcon=phonon-blood\nTerminal=false\nNoDisplay=true\n"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
-/// Remove the autostart file; missing file is success. Python:
-/// remove_autostart (unlink missing_ok=True).
-pub fn engine_autostart_remove() -> (bool, str) needs { std.sys.Env, std.sys.Fs } {
-    let path = autostart_path()
-    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
-    if std.sys.Fs.exists(path) ?? false {
-        (false, "could not remove autostart")
-    } else {
-        (true, "autostart removed")
-    }
+pub fn autostart_enabled() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.exists(autostart_path()) ?? false
 }
 
-// ----------------------------------------------------------------- tests
-// Pure logic + MemFs/Env/Process test layers only; no real engine is started.
+// ------------------------------------------------------------------ tests
 
-test "tail of a missing log is empty" {
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+test "engine states follow the process and the log" {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
-        assert engine_tail_log(400) == ""
+        assert engine_status() == .Stopped
+        assert engine_tail_log(10) == ""
+        put(engine_pid_path(), "4242\n")?
+        assert engine_status() == .Stopped
+        put("/proc/4242/cmdline", "/opt/other\0run\0")?
+        assert engine_running_pid().is_none()
+        put("/proc/4242/cmdline", "/home/u/bin/phonon-blood\0transcribe\0")?
+        assert engine_running_pid().is_none()
+        put("/proc/4242/cmdline", "/home/u/bin/phonon-blood\0run\0")?
+        assert engine_status() == .Starting
+        put(engine_log_path(), "loading\nready: hold F9 to dictate\n> hello\n")?
+        assert engine_status() == .Ready
+        assert engine_tail_log(1) == "> hello"
     }
 }
 
-test "tail returns the last lines joined" {
+test "a failed start is reported in the engine's own words" {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(log_path(), "l1\nl2\nl3\n")? } catch { std.sys.IoError { .. } => () }
-        assert engine_tail_log(2) == "l2\nl3"
-        assert engine_tail_log(100) == "l1\nl2\nl3"
+        put(engine_log_path(), "loading\ncannot grab F9: another app owns the shortcut\n")?
+        assert engine_status() == .Failed
+        assert (engine_startup_error() ?? "") == "cannot grab F9: another app owns the shortcut"
     }
 }
 
-test "status is stopped when nothing runs" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        let s = engine_status("/repo")
-        match s {
-            .Stopped => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "stale pid file of a foreign process is ignored" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(pid_path(), "999999")? } catch { std.sys.IoError { .. } => () }
-        // /proc/999999 does not exist in the test host: the pid is stale, the
-        // engine is not running, and the status is Stopped.
-        let s = engine_status("/repo")
-        match s {
-            .Stopped => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "status is starting when proc cmdline matches" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        ensure_dir_tree("/proc/4242")
-        let w1 = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let w2 = try { std.sys.write_text("/proc/4242/cmdline", "/usr/bin/python3 /repo/dictate.py --model m")? } catch { std.sys.IoError { .. } => () }
-        let s = engine_status("/repo")
-        match s {
-            .Starting => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "status is ready when the log has the ready line" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        ensure_dir_tree("/proc/4242")
-        let w1 = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let w2 = try { std.sys.write_text("/proc/4242/cmdline", "/usr/bin/python3 /repo/dictate.py")? } catch { std.sys.IoError { .. } => () }
-        let w3 = try { std.sys.write_text(log_path(), "loading model\nready: engine up\n")? } catch { std.sys.IoError { .. } => () }
-        let s = engine_status("/repo")
-        match s {
-            .Ready => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "status is failed when the log has a hotkey error" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        ensure_dir_tree("/proc/4242")
-        let w1 = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let w2 = try { std.sys.write_text("/proc/4242/cmdline", "/usr/bin/python3 /repo/dictate.py")? } catch { std.sys.IoError { .. } => () }
-        let w3 = try { std.sys.write_text(log_path(), "cannot grab hotkey ctrl+space\n")? } catch { std.sys.IoError { .. } => () }
-        let s = engine_status("/repo")
-        match s {
-            .Failed => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "ready line outside the last 20 lines is ignored" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        ensure_dir_tree("/proc/4242")
-        let w1 = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let w2 = try { std.sys.write_text("/proc/4242/cmdline", "/usr/bin/python3 /repo/dictate.py")? } catch { std.sys.IoError { .. } => () }
-        let log = "ready: up\n"
-        let i = 0u64
-        while i < 25 {
-            log.push("filler\n")
-            i = i + 1
-        }
-        let w3 = try { std.sys.write_text(log_path(), log)? } catch { std.sys.IoError { .. } => () }
-        let s = engine_status("/repo")
-        match s {
-            .Starting => assert true,
-            _ => assert false,
-        }
-    }
-}
-
-test "startup error strips ansi and trims" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(log_path(), "noise\n\x1b[31mcannot grab the hotkey\x1b[0m\n")? } catch { std.sys.IoError { .. } => () }
-        let e = engine_startup_error()
-        if e is Some(t) {
-            assert t == "cannot grab the hotkey"
-        } else {
-            assert false
-        }
-    }
-}
-
-test "startup error takes the newest match" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(log_path(), "cannot grab old\nfine\ncannot grab newer\n")? } catch { std.sys.IoError { .. } => () }
-        let e = engine_startup_error()
-        if e is Some(t) {
-            assert t == "cannot grab newer"
-        } else {
-            assert false
-        }
-    }
-}
-
-test "startup error is none on a clean log" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(log_path(), "all good\n")? } catch { std.sys.IoError { .. } => () }
-        let e = engine_startup_error()
-        match e {
-            .None => assert true,
-            .Some(_) => assert false,
-        }
-    }
-}
-
-test "launch args follow engine_args order" {
-    let launch = EngineLaunch {
-        model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-        insert: "type", hud: true, device: .None, hotkey: "ctrl+space",
-    }
-    let args = engine_launch_args(launch)
-    assert args.len() == 12
-    assert (args.get(0) ?? "") == "--model"
-    assert (args.get(1) ?? "") == "m1"
-    assert (args.get(2) ?? "") == "--tap-sec"
-    assert (args.get(3) ?? "") == "0.4"
-    assert (args.get(4) ?? "") == "--pause-sec"
-    assert (args.get(5) ?? "") == "1.5"
-    assert (args.get(6) ?? "") == "--fine-pause-sec"
-    assert (args.get(7) ?? "") == "0.3"
-    assert (args.get(8) ?? "") == "--insert"
-    assert (args.get(9) ?? "") == "type"
-    assert (args.get(10) ?? "") == "--hotkey"
-    assert (args.get(11) ?? "") == "ctrl+space"
-}
-
-test "launch args omit no-hud and device when unset" {
-    let launch = EngineLaunch {
-        model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-        insert: "paste", hud: true, device: .None, hotkey: "ctrl+space",
-    }
-    let args = engine_launch_args(launch)
-    assert args.len() == 12
-    let hud_off = EngineLaunch {
-        model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-        insert: "paste", hud: false, device: .Some(3i64), hotkey: "ctrl+space",
-    }
-    let args2 = engine_launch_args(hud_off)
-    assert args2.len() == 15
-    assert (args2.get(12) ?? "") == "--no-hud"
-    assert (args2.get(13) ?? "") == "--device"
-    assert (args2.get(14) ?? "") == "3"
-}
-
-test "desktop quote keeps clean words bare" {
-    assert desktop_quote("plain") == "plain"
-    assert desktop_quote("ctrl+space") == "ctrl+space"
-}
-
-test "desktop quote escapes and wraps dirty words" {
-    assert desktop_quote("with space") == "\"with space\""
-    assert desktop_quote("dollar$$sign") == "\"dollar\\$$sign\""
-    assert desktop_quote("") == "\"\""
-    assert desktop_quote("quo\"te") == "\"quo\\\"te\""
-}
-
-test "autostart file has the exact eight lines" {
-    let m = try { std.sys.EnvMap.from([("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/cfg")])? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(m) } {
-        let launch = EngineLaunch {
-            model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-            insert: "paste", hud: true, device: .None, hotkey: "ctrl+space",
-        }
-        let r = engine_autostart_write("/repo", "/usr/bin/python3", launch, "Ctrl+Space")
-        assert r.0
-        let expected = "[Desktop Entry]\nType=Application\nName=Phonon Dictation\nComment=Local push-to-talk dictation (hold Ctrl+Space)\nExec=env PHONON_PYTHON=/usr/bin/python3 /repo/start.sh start --model m1 --tap-sec 0.4 --pause-sec 1.5 --fine-pause-sec 0.3 --insert paste --hotkey ctrl+space\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
-        let content = try { std.sys.Fs.read_text(autostart_path())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-        assert content == expected
-    }
-}
-
-test "autostart remove is idempotent" {
-    provide { std.sys.MemFs, std.sys.Env.Empty } {
-        let r1 = engine_autostart_remove()
-        assert r1.0
-        assert r1.1 == "autostart removed"
-        let r2 = engine_autostart_remove()
-        assert r2.0
-    }
-}
-
-test "stop when not running clears the pid file" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        let w = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let r = engine_stop("/repo", "/usr/bin/python3")
-        assert r.0
-        assert r.1 == "engine is already stopped"
-        assert !(std.sys.Fs.exists(pid_path()) ?? true)
-    }
-}
-
-test "start runs the launcher and reports success" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
-        ensure_dir_tree("/repo")
-        let w = try { std.sys.write_text("/repo/start.sh", "#!/bin/sh\n")? } catch { std.sys.IoError { .. } => () }
-        let launch = EngineLaunch {
-            model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-            insert: "paste", hud: true, device: .None, hotkey: "ctrl+space",
-        }
-        let r = engine_start("/repo", "/usr/bin/python3", launch)
-        assert r.0
-        assert r.1 == "engine started"
-    }
-}
-
-test "start reports a missing launcher" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
-        let launch = EngineLaunch {
-            model: "m1", tap_sec: 0.4, pause_sec: 1.5, fine_pause_sec: 0.3,
-            insert: "paste", hud: true, device: .None, hotkey: "ctrl+space",
-        }
-        let r = engine_start("/repo", "/usr/bin/python3", launch)
-        assert !r.0
-        assert r.1 == "missing launcher: /repo/start.sh"
-    }
-}
-
-test "stop runs stop.sh and waits for exit" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.Tasks.Deterministic } {
-        ensure_dir_tree("/.cache/phonon-dictation")
-        ensure_dir_tree("/proc/4242")
-        ensure_dir_tree("/repo")
-        let w1 = try { std.sys.write_text(pid_path(), "4242")? } catch { std.sys.IoError { .. } => () }
-        let w2 = try { std.sys.write_text("/proc/4242/cmdline", "/usr/bin/python3 /repo/dictate.py")? } catch { std.sys.IoError { .. } => () }
-        let w3 = try { std.sys.write_text("/repo/stop.sh", "#!/bin/sh\n")? } catch { std.sys.IoError { .. } => () }
-        let r = engine_stop("/repo", "/usr/bin/python3")
-        assert r.0
-        assert r.1 == "engine stopped"
-        assert !(std.sys.Fs.exists(pid_path()) ?? true)
-    }
+test "desktop quoting" {
+    assert desktop_quote("/a b/c") == "\"/a b/c\""
+    assert desktop_quote("/a$$b%") == "\"/a\\$$b%%\""
 }
