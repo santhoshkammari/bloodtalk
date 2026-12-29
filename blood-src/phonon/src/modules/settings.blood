@@ -275,7 +275,7 @@ test "round trip on disk" {
         }
         let path = settings_save(st, .Some("${dir}/phonon-dictation/app.json"))?
         assert path == "${dir}/phonon-dictation/app.json"
-        let back = settings_load(.Some(path))
+        let back = settings_load(.Some(path.clone()))
         assert back.model == st.model
         assert back.tap_sec == st.tap_sec
         assert back.pause_sec == st.pause_sec
