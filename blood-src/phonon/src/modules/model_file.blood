@@ -1,0 +1,154 @@
+namespace phonon.modules
+
+// Reader for `model.fermion` (format fermion-five-value-parakeet-v1):
+// u64le header length, JSON header with an index, then the records in order.
+//   five_value  packed encoder matrix, given to the C library as it is
+//   int6        rows * cols 6-bit values (+32), then one half-float scale per row
+//   fp16        half floats
+
+pub enum ModelError {
+    /// The file is not a model this engine can run.
+    pub BadModel { why: str },
+    /// The C library refused a call.
+    pub Engine { why: str },
+}
+
+pub struct ModelRecord {
+    pub kind: str,
+    pub rows: u64,
+    pub cols: u64,
+    pub at: u64,
+    pub len: u64,
+}
+
+pub struct ModelFile {
+    pub data: Vec<u8>,
+    pub index: Map<str, ModelRecord>,
+}
+
+/// 6-bit matrix as the word decoder wants it.
+pub struct Int6 {
+    pub q: Vec<i8>,
+    pub scale: Vec<f16>,
+}
+
+pub fn model_file_parse(move data: Vec<u8>) -> ModelFile fails { ModelError } {
+    if data.len() < 8 { fail ModelError.BadModel { why: "file too short" } }
+    let head: u64 = 0
+    for i in 0..8 { head = head | (data[i].to_u64() << (i * 8)) }
+    if head > data.len() - 8 { fail ModelError.BadModel { why: "header runs past the end" } }
+    let index: Map<str, ModelRecord> = Map.new()
+    let at: u64 = 8 + head
+    try {
+        let doc = std.json.Cursor.new(data.view_of()[8..8 + head])
+        if doc.field("format")?.as_str()? != "fermion-five-value-parakeet-v1" {
+            fail ModelError.BadModel { why: "unknown format" }
+        }
+        let list = doc.field("index")?
+        while std.json.Cursor.next_elem(mut list)? is .Some(e) {
+            let total: u64 = 1
+            let rows: u64 = 0
+            let shape = e.field("shape")?
+            while std.json.Cursor.next_elem(mut shape)? is .Some(d) {
+                let n = d.as_u64()?
+                if rows == 0 { rows = n }
+                total = total * n
+            }
+            let len = e.field("b")?.as_u64()?
+            if len > data.len() - at { fail ModelError.BadModel { why: "file is cut short" } }
+            index.insert(e.field("n")?.as_str()?, ModelRecord {
+                kind: e.field("k")?.as_str()?,
+                rows: rows,
+                cols: if rows == 0 { 0 } else { total / rows },
+                at: at,
+                len: len,
+            })
+            at = at + len
+        }
+    } catch {
+        std.json.Bad { .. } => fail ModelError.BadModel { why: "header is not valid JSON" },
+        _ => ?,
+    }
+    if at != data.len() { fail ModelError.BadModel { why: "extra bytes at the end" } }
+    ModelFile { data: data, index: index }
+}
+
+pub fn model_record(m: ModelFile, name: str, kind: str) -> view ModelRecord from { m } fails { ModelError } {
+    let .Some(r) = m.index.get_view_str(name) else { fail ModelError.BadModel { why: "missing $name" } }
+    if r.kind != kind { fail ModelError.BadModel { why: "$name is ${r.kind}, not $kind" } }
+    r
+}
+
+pub fn model_bytes(m: ModelFile, r: ModelRecord) -> [u8] from { m } {
+    m.data.view_of()[r.at..r.at + r.len]
+}
+
+fn halves(b: [u8]) -> Vec<f16> {
+    let n = b.len() / 2
+    let out = Vec.with_capacity<f16>(n)
+    for i in 0..n {
+        out.push(std.f16.from_bits(b[2 * i].to_u16() | (b[2 * i + 1].to_u16() << 8)))
+    }
+    out
+}
+
+pub fn model_f16(m: ModelFile, name: str) -> Vec<f16> fails { ModelError } {
+    let r = model_record(m, name, "fp16")?
+    halves(model_bytes(m, r))
+}
+
+pub fn model_int6(m: ModelFile, name: str) -> Int6 fails { ModelError } {
+    let r = model_record(m, name, "int6")?
+    int6_unpack(model_bytes(m, r), r.rows, r.cols)?
+}
+
+fn int6_unpack(b: [u8], rows: u64, cols: u64) -> Int6 fails { ModelError } {
+    let total = rows * cols
+    let body = (total + 3) / 4 * 3
+    if b.len() != body + 2 * rows { fail ModelError.BadModel { why: "int6 record has the wrong size" } }
+    let q = Vec.with_capacity<i8>(total + 3)
+    let i: u64 = 0
+    while i < body {
+        let v = b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16)
+        q.push(((v & 63).to_i32() - 32).to_i8())
+        q.push((((v >> 6) & 63).to_i32() - 32).to_i8())
+        q.push((((v >> 12) & 63).to_i32() - 32).to_i8())
+        q.push(((v >> 18).to_i32() - 32).to_i8())
+        i = i + 3
+    }
+    q.truncate(total)
+    Int6 { q: q, scale: halves(b[body..b.len()]) }
+}
+
+/// Any int6 or fp16 record as plain floats.
+pub fn model_f32(m: ModelFile, name: str) -> Vec<f32> fails { ModelError } {
+    let .Some(r) = m.index.get_view_str(name) else { fail ModelError.BadModel { why: "missing $name" } }
+    let out: Vec<f32> = Vec.new()
+    if r.kind == "int6" {
+        let w = model_int6(m, name)?
+        out = Vec.with_capacity<f32>(w.q.len())
+        for row in 0..r.rows {
+            let s = w.scale[row].to_f32()
+            for c in 0..r.cols { out.push(w.q[row * r.cols + c].to_f32() * s) }
+        }
+    } else {
+        for x in model_f16(m, name)? { out.push(x.to_f32()) }
+    }
+    out
+}
+
+test "int6 unpacks four values from three bytes" {
+    // values -32, 0, 31, 1 -> stored 0, 32, 63, 33; scale 0.5
+    let v: u32 = 0 | (32 << 6) | (63 << 12) | (33 << 18)
+    let b: Vec<u8> = [(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v >> 16).to_u8(), 0, 56]
+    let w = int6_unpack(b, 1, 4)?
+    assert w.q[0] == -32 && w.q[1] == 0 && w.q[2] == 31 && w.q[3] == 1
+    assert w.scale[0].to_f32() == 0.5
+}
+
+test "a damaged model file is refused" {
+    let short: Vec<u8> = [1, 2, 3]
+    assert (try model_file_parse(move short)).is_err()
+    let lying: Vec<u8> = [255, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert (try model_file_parse(move lying)).is_err()
+}
