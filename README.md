@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/santhoshkammari/bloodtalk.svg)](https://bloodpkg.org/pkg/santhoshkammari/bloodtalk/)
+
 <p align="center"><img src="assets/bloodtalk.svg" width="112" alt="Bloodtalk icon: a red drop with a sound wave cut out of it"></p>
 <h1 align="center">Bloodtalk</h1>
 <p align="center">
