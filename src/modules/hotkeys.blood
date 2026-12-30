@@ -2,7 +2,8 @@ namespace phonon.modules
 
 // The dictation shortcut: one canonical text form, shared by the settings
 // window and the engine (port of hotkey.py). Canonical form is lower case,
-// modifiers first and in a fixed order: "ctrl+space", "f9", "alt+shift+d".
+// modifiers first and in a fixed order: "ctrl+space", "f9", "alt+shift+d". One
+// Ctrl, Alt, Shift or Super key alone names its side: "ctrl_r", "alt_l".
 
 pub const HOTKEY_DEFAULT: str = "f9"
 
@@ -58,6 +59,55 @@ priv fn hotkey_alias(name: str) -> Option<str> {
     }
 }
 
+/// The modifier keys that can be a shortcut on their own: canonical name, the
+/// way a person writes it, its keysyms, and the mask bits it sets while down.
+struct LoneKey { name: str, label: str, keysyms: Vec<str>, mask: u32 }
+
+fn lone_keys() -> Vec<LoneKey> {
+    [
+        LoneKey { name: "ctrl_l", label: "Left Ctrl", keysyms: ["Control_L"], mask: 4 },
+        LoneKey { name: "ctrl_r", label: "Right Ctrl", keysyms: ["Control_R"], mask: 4 },
+        LoneKey { name: "alt_l", label: "Left Alt", keysyms: ["Alt_L"], mask: 8 },
+        // On many layouts the right Alt key is AltGr.
+        LoneKey { name: "alt_r", label: "Right Alt", keysyms: ["Alt_R", "ISO_Level3_Shift"], mask: 136 },
+        LoneKey { name: "shift_l", label: "Left Shift", keysyms: ["Shift_L"], mask: 1 },
+        LoneKey { name: "shift_r", label: "Right Shift", keysyms: ["Shift_R"], mask: 1 },
+        LoneKey { name: "super_l", label: "Left Super", keysyms: ["Super_L"], mask: 64 },
+        LoneKey { name: "super_r", label: "Right Super", keysyms: ["Super_R"], mask: 64 },
+    ]
+}
+
+/// Whether a canonical key is a modifier key, like "ctrl_r".
+pub fn hotkey_is_lone(key: str) -> bool {
+    for k in lone_keys() { if k.name == key { return true } }
+    false
+}
+
+/// The mask bits a lone key sets itself; 0 for any other key.
+pub fn hotkey_lone_mask(key: str) -> u32 {
+    for k in lone_keys() { if k.name == key { return k.mask } }
+    0
+}
+
+/// Every key on this keyboard that is the lone key `key`. More than one when
+/// the layout says so, like Caps Lock turned into a Ctrl.
+pub fn hotkey_lone_keycodes(d: std.ffi.MutPtr<u8>, key: str) -> Vec<u32> needs { phonon.ffi.xlib } {
+    for k in lone_keys() {
+        if k.name != key { continue }
+        for name in k.keysyms {
+            let codes = phonon.ffi.x11_keycodes(d, name) ?? Vec.new()
+            if codes.len() > 0 { return codes }
+        }
+    }
+    Vec.new()
+}
+
+/// The lone key a keycode stands for, like "alt_r".
+pub fn hotkey_lone_named(d: std.ffi.MutPtr<u8>, keycode: u32) -> Option<str> needs { phonon.ffi.xlib } {
+    for k in lone_keys() { if hotkey_lone_keycodes(d, k.name).contains(keycode) { return .Some(k.name.clone()) } }
+    .None
+}
+
 /// "f1" to "f24", without leading zeros.
 priv fn hotkey_is_function(name: str) -> bool {
     for n in 1..25 {
@@ -85,6 +135,13 @@ pub fn hotkey_parse(text: str) -> phonon.types.HotkeySpec fails { HotkeyError } 
         if p.len() > 0 { parts.push(p.clone()) }
     }
     if parts.len() == 0 { fail HotkeyError.Empty }
+    if parts.len() == 1 {
+        for k in lone_keys() {
+            if parts[0] == k.name || parts[0] == std.text.lower(k.label) {
+                return phonon.types.HotkeySpec { modifiers: [], key: k.name.clone() }
+            }
+        }
+    }
     let held: Vec<str> = []
     for i in 0..parts.len() - 1 {
         match hotkey_modifier(parts[i]) {
@@ -118,6 +175,7 @@ pub fn hotkey_keysym(key: str) -> str {
 
 /// The way a person writes a canonical key: "return" -> "Enter".
 pub fn hotkey_key_label(key: str) -> str {
+    for k in lone_keys() { if k.name == key { return k.label.clone() } }
     match key {
         "return" => "Enter",
         "escape" => "Esc",
@@ -166,8 +224,20 @@ test "shortcuts have one canonical form" {
     }
 }
 
+test "one modifier key alone is a shortcut, and its side counts" {
+    for (text, canonical, label) in [
+        ("ctrl_l", "ctrl_l", "Left Ctrl"), ("Right Ctrl", "ctrl_r", "Right Ctrl"), (" ALT_R ", "alt_r", "Right Alt"),
+        ("left alt", "alt_l", "Left Alt"), ("shift_r", "shift_r", "Right Shift"), ("super_l", "super_l", "Left Super"),
+    ] {
+        std.test.assert_eq(text, hotkey_normalise(text)?, canonical)
+        std.test.assert_eq(text, hotkey_label(text)?, label)
+        assert hotkey_is_lone(canonical) && hotkey_lone_mask(canonical) != 0
+    }
+    for key in ["f9", "ctrl", "space", "ctrl+space"] { assert !hotkey_is_lone(key) && hotkey_lone_mask(key) == 0 }
+}
+
 test "shortcuts that cannot be used are refused" {
-    for text in ["", " + ", "ctrl+", "hyper+a", "ctrl+f25", "ctrl+f0", "ctrl+f01", "ctrl+spacebar", "é"] {
+    for text in ["", " + ", "ctrl+", "hyper+a", "ctrl+f25", "ctrl+f0", "ctrl+f01", "ctrl+spacebar", "é", "ctrl", "ctrl+alt", "ctrl+alt_r", "ctrl_r+a"] {
         let got = try { hotkey_normalise(text)? } catch { e => hotkey_error_text(e) }
         // "ctrl+" is the key "ctrl", which is a modifier and not a key.
         assert got == "empty shortcut" || got.starts_with("unknown ")

@@ -18,7 +18,21 @@ const CHUNK: u32 = 1600
 /// release, finish without it.
 const RELEASE_LIMIT_NS: u64 = 500000000
 
-struct Active { id: u64, path: str, released: Option<u64> }
+/// How long Ctrl, Alt, Shift or Super alone is held before the pill shows, so
+/// that it does not flash at every Ctrl+C.
+const QUIET_NS: u64 = 250000000
+/// Another key or a click this soon after such a shortcut makes it an ordinary
+/// combination. Later ones no longer throw a dictation away.
+const COMBINATION_NS: u64 = 1000000000
+
+struct Active {
+    id: u64,
+    path: str,
+    released: Option<u64>,
+    /// False while the pill does not show it yet, or no longer.
+    shown: bool,
+    cancelled: bool,
+}
 
 struct Live {
     queue: LiveQueue,
@@ -27,6 +41,13 @@ struct Live {
     /// Counts changes, so the same state twice is shown twice.
     hud_changes: u64,
     latest: str,
+    // Only for a shortcut that is a modifier key alone:
+    /// It is down. Typing now would make Ctrl+letters of the letters.
+    shortcut_down: bool,
+    /// The modifiers that are down, and Caps Lock (2) while it is on.
+    modifiers: u32,
+    /// This program is pressing keys, which must not count as the shortcut.
+    typing: bool,
 }
 
 enum Output { Finished { recording: Recording }, PasteLatest }
@@ -47,17 +68,53 @@ fn show_state(mut st: Live, state: HudState) {
 
 // ---------------------------------------------------------------- recording
 
-fn recording_start(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// End the active recording in the queue. Returns its length, or None when
+/// there is none or it was cancelled.
+fn active_close(mut st: Live) -> Option<f64> {
+    let .Some(a) = std.mem.replace(mut st.active, .None) else { return .None }
+    if a.cancelled {
+        st.queue.cancel(a.id)
+        return .None
+    }
+    st.queue.finish(a.id, MIN_SEC)
+}
+
+/// With `quiet` nothing shows yet; recording_show does that.
+fn recording_start(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, quiet: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let made: Option<str> = try { .Some(pcm_create(audio_directory())?) } catch { std.sys.IoError { .. } => .None }
     let kept = made.is_some()
     let path = made ?? ""
     std.sync.Shared.with_mutex(live, |mut b| {
+        // Pressed again before the last chunk of the previous one came.
+        let _ = active_close(mut b[0])
         let id = b[0].queue.start(if kept { .Some(path.clone()) } else { .None }, false)
-        b[0].active = .Some(Active { id: id, path: path.clone(), released: .None })
-        show_state(mut b[0], .Listening)
+        b[0].active = .Some(Active { id: id, path: path.clone(), released: .None, shown: false, cancelled: false })
     })
     if !kept { say("cannot keep a copy of the audio on disk") }
-    say("● REC  speak...")
+    if !quiet { recording_show(live) }
+}
+
+fn recording_show(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) needs { std.sys.Stdio } {
+    let news = std.sync.Shared.with_mutex(live, |mut b| {
+        if b[0].active is .Some(a) && !a.shown && a.released.is_none() {
+            b[0].active = .Some(Active { id: a.id, path: a.path.clone(), released: .None, shown: true, cancelled: false })
+            show_state(mut b[0], .Listening)
+            true
+        } else { false }
+    })
+    if news { say("● REC  speak...") }
+}
+
+/// The shortcut was part of a combination: the capture thread drops the
+/// recording, and the pill goes away if it was there.
+fn recording_cancel(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) {
+    let now = std.perf.now_ns()
+    std.sync.Shared.with_mutex(live, |mut b| {
+        if b[0].active is .Some(a) {
+            if a.shown { show_state(mut b[0], .Hidden) }
+            b[0].active = .Some(Active { id: a.id, path: a.path.clone(), released: .Some(now), shown: false, cancelled: true })
+        }
+    })
 }
 
 /// The key was let go: the capture thread adds the chunk in flight and ends
@@ -66,7 +123,7 @@ fn recording_release(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) {
     let now = std.perf.now_ns()
     std.sync.Shared.with_mutex(live, |mut b| {
         if b[0].active is .Some(a) {
-            b[0].active = .Some(Active { id: a.id, path: a.path.clone(), released: .Some(now) })
+            b[0].active = .Some(Active { id: a.id, path: a.path.clone(), released: .Some(now), shown: true, cancelled: false })
             show_state(mut b[0], .Working)
         }
     })
@@ -74,8 +131,8 @@ fn recording_release(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) {
 
 fn recording_finish(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, id: u64) needs { std.sys.Stdio } {
     let seconds: Option<f64> = std.sync.Shared.with_mutex(live, |mut b| {
-        b[0].active = .None
-        b[0].queue.finish(id, MIN_SEC)
+        // A newer one may have taken its place, and ended it.
+        if b[0].active is .Some(a) && a.id == id { active_close(mut b[0]) } else { .None }
     })
     if seconds is .Some(s) { say("■ ${seconds_text(s, 1)}s  finishing...") }
 }
@@ -192,16 +249,43 @@ fn with_separator(text: str, at_line_start: bool) -> str {
     if at_line_start || text.starts_with(" ") || text.starts_with("\n") { text.clone() } else { " $text" }
 }
 
-fn insert_text(text: str, paste: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    if paste && phonon.ffi.clipboard.paste_text(text) { return }
-    if !phonon.ffi.clipboard.type_keys(text) { say("typing failed: is xdotool installed?") }
+/// `lone`: the shortcut is a modifier key alone. The next dictation may have
+/// begun already, so this waits until the key is let go.
+fn insert_text(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, text: str, paste: bool, lone: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let clear = !lone || wait_for_release(live)
+    if !(paste && phonon.ffi.clipboard.paste_text(text, clear)) && !phonon.ffi.clipboard.type_keys(text, clear) {
+        say("typing failed: is xdotool installed?")
+    }
+    if lone {
+        // the last key may still be on its way to the main thread
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.sync.Shared.with_mutex(live, |mut b| { b[0].typing = false })
+    }
 }
 
-fn output_recording(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, r: Recording, paste: bool, mut at_line_start: bool)
+/// Other modifiers get 2 s to be let go, in case one is locked. Returns
+/// whether some are left, or Caps Lock is on.
+fn wait_for_release(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>) -> bool needs { std.sys.Clock } {
+    let start = std.perf.now_ns()
+    while true {
+        let late = std.perf.now_ns() - start > 2000000000
+        let (go, left) = std.sync.Shared.with_mutex(live, |mut b| {
+            let go = !b[0].shortcut_down && (b[0].modifiers & ~2 == 0 || late)
+            if go { b[0].typing = true }
+            (go, b[0].modifiers != 0)
+        })
+        if go { return left }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn output_recording(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, r: Recording, paste: bool, lone: bool, mut at_line_start: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let end: HudState = .Done
     if r.session.discarded {
-        if !r.recovered { say("…too short, ignored") }
+        if !r.recovered && !r.cancelled { say("…too short, ignored") }
         r.session.delete_audio()
     } else {
         let text = r.session.text()
@@ -218,28 +302,30 @@ fn output_recording(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, r: Recordi
             say(if r.recovered { "recovered: $text" } else { "> $text" })
             std.sync.Shared.with_mutex(live, |mut b| { b[0].latest = text.clone() })
             if !r.recovered {
-                insert_text(with_separator(text, at_line_start), paste)
+                insert_text(live, with_separator(text, at_line_start), paste, lone)
                 at_line_start = text.ends_with("\n")
             }
         } else if !r.recovered { say("…nothing heard") }
         for e in r.session.errors { say("transcription problem: $e") }
         if r.session.errors.len() > 0 { end = .Failed } else if saved { r.session.delete_audio() }
     }
-    if r.recovered { return }
+    if r.recovered || r.cancelled { return }
     // A new recording may already be running; its state stays on screen.
-    std.sync.Shared.with_mutex(live, |mut b| { if b[0].active.is_none() { show_state(mut b[0], end) } })
+    std.sync.Shared.with_mutex(live, |mut b| {
+        if !(b[0].active is .Some(a) && a.shown) { show_state(mut b[0], end) }
+    })
 }
 
-fn output_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, out: std.sync.Channel<Output>, paste: bool)
+fn output_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, out: std.sync.Channel<Output>, paste: bool, lone: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let at_line_start = true
     while true {
         let next = try { out.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         match next {
-            .Finished { recording } => output_recording(live, recording, paste, mut at_line_start),
+            .Finished { recording } => output_recording(live, recording, paste, lone, mut at_line_start),
             .PasteLatest => {
                 let text = std.sync.Shared.with_mutex(live, |mut b| b[0].latest.clone())
-                if text.len() == 0 { say("no saved transcript yet") } else { insert_text(text, paste) }
+                if text.len() == 0 { say("no saved transcript yet") } else { insert_text(live, text, paste, lone) }
             }
         }
     }
@@ -249,10 +335,35 @@ fn output_loop(live: std.sync.Shared<std.sync.Mutex<Vec<Live>>>, out: std.sync.C
 
 /// What a press or release of the shortcut means. Holding records until the
 /// release; a tap shorter than `tap_ns` keeps recording until the next tap.
-struct Trigger { tap_ns: u64, down: bool, hands_free: bool, pressed_at: u64 }
+///
+/// A modifier key alone is also half of combinations like Ctrl+C. `other` and
+/// `combined` tell it so, and then that press counts for nothing.
+struct Trigger { tap_ns: u64, down: bool, hands_free: bool, combined: bool, pressed_at: u64 }
 
 @derive(Copy, Eq, Show)
-enum Act { Nothing, Start, HandsFree, Finish }
+enum Act { Nothing, Start, HandsFree, Finish, Cancel }
+
+fn Trigger.new(tap_ns: u64) -> Trigger { Trigger { tap_ns: tap_ns, down: false, hands_free: false, combined: false, pressed_at: 0 } }
+
+/// Pressed while other modifiers or a mouse button are down.
+fn Trigger.press_combined(mut t: Trigger) -> Act {
+    if t.down { return .Nothing }
+    t.down = true
+    t.combined = true
+    .Nothing
+}
+
+/// Another key or a mouse button went down.
+fn Trigger.other(mut t: Trigger, now: u64) -> Act {
+    if !t.down || t.combined { return .Nothing }
+    if t.hands_free {
+        t.combined = true
+        return .Nothing
+    }
+    if now - t.pressed_at >= COMBINATION_NS { return .Nothing }
+    t.combined = true
+    .Cancel
+}
 
 fn Trigger.press(mut t: Trigger, now: u64) -> Act {
     // Auto-repeat sends more presses while the key is held.
@@ -266,6 +377,10 @@ fn Trigger.press(mut t: Trigger, now: u64) -> Act {
 fn Trigger.release(mut t: Trigger, now: u64) -> Act {
     if !t.down { return .Nothing }
     t.down = false
+    if t.combined {
+        t.combined = false
+        return .Nothing
+    }
     if !t.hands_free && now - t.pressed_at < t.tap_ns {
         t.hands_free = true
         return .HandsFree
@@ -280,7 +395,11 @@ fn keycode_of(d: std.ffi.MutPtr<u8>, name: str) -> Option<u32> needs { phonon.ff
 
 struct Screen {
     d: std.ffi.MutPtr<u8>,
-    key: u32,
+    /// The shortcut's key; more than one when the keyboard has several Ctrls.
+    keys: Vec<u32>,
+    /// For a modifier key alone, the mask bits it sets; otherwise 0. Such a
+    /// key is watched and not grabbed, so other programs keep their Ctrl+C.
+    lone: u32,
     /// 0 when another app owns Ctrl+Alt+V.
     paste_key: u32,
     /// Empty when the pill is switched off.
@@ -292,11 +411,18 @@ fn screen_open(set: AppSettings, spec: phonon.types.HotkeySpec, label: str) -> O
     needs { std.sys.Stdio, phonon.ffi.xlib, phonon.ffi.xdraw } {
     let .Some(d) = phonon.ffi.x11_connect() else { say("cannot connect to the X display"); return .None }
     let mask = phonon.ffi.x11_modifier_mask(spec.modifiers) ?? 0
-    let .Some(key) = keycode_of(d, hotkey_keysym(spec.key)) else {
+    let lone = hotkey_lone_mask(spec.key)
+    let keys = hotkey_lone_keycodes(d, spec.key)
+    if lone == 0 && keycode_of(d, hotkey_keysym(spec.key)) is .Some(key) { keys.push(key) }
+    if keys.len() == 0 {
         say("cannot use hotkey $label: no such key on this keyboard")
         return .None
     }
-    if !phonon.ffi.x11_grab_key(d, key, mask) {
+    if lone != 0 && !phonon.ffi.x11_watch_keys(d) {
+        say("cannot use hotkey $label: the X server has no XInput 2.1")
+        return .None
+    }
+    if lone == 0 && !phonon.ffi.x11_grab_key(d, keys[0], mask) {
         say("cannot grab $label: another app owns the shortcut")
         return .None
     }
@@ -305,7 +431,7 @@ fn screen_open(set: AppSettings, spec: phonon.types.HotkeySpec, label: str) -> O
     if !paste_ok { say("Ctrl+Alt+V unavailable: another app owns the shortcut") }
     let hud: Vec<Hud> = Vec.new()
     if set.hud { hud.push(hud_open(d)) }
-    .Some(Screen { d: d, key: key, paste_key: if paste_ok { paste_key } else { 0 }, hud: move hud })
+    .Some(Screen { d: d, keys: move keys, lone: lone, paste_key: if paste_ok { paste_key } else { 0 }, hud: move hud })
 }
 
 /// Run the engine until it is stopped. Returns the exit code when it cannot
@@ -342,18 +468,19 @@ pub fn dictation_run(model_dir: str) -> u8
     let first: Vec<Live> = Vec.new()
     first.push(Live {
         queue: LiveQueue.new(set.pause_sec, set.fine_pause_sec), active: .None, hud: .Hidden, hud_changes: 0,
-        latest: transcript_latest(history),
+        latest: transcript_latest(history), shortcut_down: false, modifiers: 0, typing: false,
     })
     let live = std.sync.Shared.new_mutex<Vec<Live>>(move first)
     let wake = std.sync.Channel.new<bool>(1)
     let out = std.sync.Channel.unbounded<Output>()
-    let trigger = Trigger { tap_ns: (set.tap_sec * 1000000000.0).to_u64(), down: false, hands_free: false, pressed_at: 0 }
+    let trigger = Trigger.new((set.tap_sec * 1000000000.0).to_u64())
     let paste = set.insert != "type"
+    let lone = screen.lone != 0
     say("ready: hold $label to dictate${if screen.paste_key != 0 { "; Ctrl+Alt+V types the latest transcript" } else { "" }}")
     scope {
         let capture = fork { capture_loop(live, wake, set.device) }
         let decoder = fork { decoder_loop(live, wake, out, speech, leftovers) }
-        let output = fork { output_loop(live, out, paste) }
+        let output = fork { output_loop(live, out, paste, lone) }
         shortcut_loop(mut screen, live, wake, out, mut trigger, label)
         capture.join()
         decoder.join()
@@ -363,6 +490,29 @@ pub fn dictation_run(model_dir: str) -> u8
     out.release()
     live.release_mutex()
     0
+}
+
+/// What an event says about the shortcut. `typing`: this program is pressing
+/// keys itself at the moment.
+fn trigger_event(screen: Screen, mut trigger: Trigger, ev: phonon.ffi.XEvent, now: u64, typing: bool) -> Act
+    needs { phonon.ffi.xlib, phonon.ffi.xdraw } {
+    if screen.lone != 0 {
+        let .Some(raw) = phonon.ffi.x11_raw_event(screen.d, ev) else { return .Nothing }
+        if typing && raw.simulated { return .Nothing }
+        if raw.kind == .ButtonDown || !screen.keys.contains(raw.code) {
+            return if raw.kind == .KeyUp { .Nothing } else { trigger.other(now) }
+        }
+        if raw.kind == .KeyUp { return trigger.release(now) }
+        // Caps Lock (2) may be on. While typing, the mask has our own Ctrl.
+        let others = phonon.ffi.held_mask(screen.d) & ~(screen.lone | 2)
+        return if others != 0 && !typing { trigger.press_combined() } else { trigger.press(now) }
+    }
+    if ev.keycode != screen.keys[0] { return .Nothing }
+    match ev.type {
+        2 => trigger.press(now),
+        3 => if phonon.ffi.x11_key_down(screen.d, ev.keycode) { .Nothing } else { trigger.release(now) },
+        _ => .Nothing,
+    }
 }
 
 /// The X loop. It never returns: a stop signal, or losing the X connection,
@@ -375,17 +525,25 @@ fn shortcut_loop(mut screen: Screen, live: std.sync.Shared<std.sync.Mutex<Vec<Li
     let shown: u64 = 0
     let busy = false
     while true {
-        if phonon.ffi.x11_next_event(d, if busy { 30 } else { 500 }) is .Some(ev) {
-            let now = std.perf.now_ns()
-            if ev.type == 2 && ev.keycode == screen.key {
-                if trigger.press(now) == .Start { recording_start(live) }
-            } else if ev.type == 3 && ev.keycode == screen.key && !phonon.ffi.x11_key_down(d, screen.key) {
-                match trigger.release(now) {
-                    .HandsFree => say("  (hands-free session on — tap $label again to transcribe)"),
-                    .Finish => recording_release(live),
-                    _ => (),
-                }
-            } else if ev.type == 2 && ev.keycode == screen.paste_key {
+        let next = phonon.ffi.x11_next_event(d, if busy { 30 } else { 500 })
+        let now = std.perf.now_ns()
+        let act: Act = if next is .Some(ev) {
+            let typing = std.sync.Shared.with_mutex(live, |mut b| b[0].typing)
+            trigger_event(screen, mut trigger, ev, now, typing)
+        } else { .Nothing }
+        match act {
+            .Start => recording_start(live, screen.lone != 0),
+            .HandsFree => {
+                recording_show(live)
+                say("  (hands-free session on — tap $label again to transcribe)")
+            }
+            .Finish => recording_release(live),
+            .Cancel => recording_cancel(live),
+            .Nothing => (),
+        }
+        if screen.lone != 0 && trigger.down && !trigger.combined && now - trigger.pressed_at >= QUIET_NS { recording_show(live) }
+        if next is .Some(ev) {
+            if ev.type == 2 && ev.keycode == screen.paste_key {
                 if !paste_down { let _ = out.send(Output.PasteLatest) }
                 paste_down = true
             } else if ev.type == 3 && ev.keycode == screen.paste_key {
@@ -393,7 +551,12 @@ fn shortcut_loop(mut screen: Screen, live: std.sync.Shared<std.sync.Mutex<Vec<Li
             } else if ev.type == 12 && screen.hud.len() > 0 { hud_paint(screen.hud[0]) }
         }
         recording_overdue(live, wake)
-        let (state, changes, active) = std.sync.Shared.with_mutex(live, |mut b| (b[0].hud, b[0].hud_changes, b[0].active.is_some()))
+        let held = if screen.lone != 0 { phonon.ffi.held_mask(d) & 0xcf } else { 0 }
+        let (state, changes, active) = std.sync.Shared.with_mutex(live, |mut b| {
+            b[0].shortcut_down = trigger.down
+            b[0].modifiers = held
+            (b[0].hud, b[0].hud_changes, b[0].active.is_some())
+        })
         let visible = state == .Listening || state == .Working
         if screen.hud.len() > 0 {
             let now = std.perf.now_ns()
@@ -408,7 +571,7 @@ fn shortcut_loop(mut screen: Screen, live: std.sync.Shared<std.sync.Mutex<Vec<Li
 // -------------------------------------------------------------------- tests
 
 test "hold, tap and second tap" {
-    let t = Trigger { tap_ns: 400, down: false, hands_free: false, pressed_at: 0 }
+    let t = Trigger.new(400)
     assert t.press(1000) == .Start
     assert t.press(1100) == .Nothing
     assert t.release(1500) == .Finish
@@ -418,6 +581,32 @@ test "hold, tap and second tap" {
     assert t.press(9000) == .Nothing
     assert t.release(9050) == .Finish
     assert t.press(9900) == .Start
+}
+
+test "a modifier key that is part of a combination does nothing" {
+    let t = Trigger.new(400)
+    // Ctrl+C
+    assert t.press(1000) == .Start
+    assert t.other(1100) == .Cancel
+    assert t.other(1150) == .Nothing
+    assert t.release(1200) == .Nothing
+    // Alt, then Ctrl
+    assert t.press_combined() == .Nothing
+    assert t.other(1300) == .Nothing
+    assert t.release(1400) == .Nothing
+    // Ctrl+C during a hands-free session leaves it running
+    assert t.press(2000) == .Start
+    assert t.release(2100) == .HandsFree
+    assert t.press(5000) == .Nothing
+    assert t.other(5100) == .Nothing
+    assert t.release(5200) == .Nothing
+    assert t.other(5300) == .Nothing
+    assert t.press(6000) == .Nothing
+    assert t.release(6100) == .Finish
+    // a key bumped in the middle of a long dictation
+    assert t.press(10000) == .Start
+    assert t.other(10000 + COMBINATION_NS) == .Nothing
+    assert t.release(10001 + COMBINATION_NS) == .Finish
 }
 
 test "a space separates dictations" {

@@ -97,6 +97,46 @@ extern service xlib {
     fn x_save_context(d: std.ffi.MutPtr<u8>, id: u64, context: i32, data: u64) -> i32 = "XSaveContext"
     fn x_find_context(d: std.ffi.MutPtr<u8>, id: u64, context: i32, mut data: ErrorCount) -> i32 = "XFindContext"
     fn x_query_keymap(d: std.ffi.MutPtr<u8>, mut keys: KeyMap) -> i32 = "XQueryKeymap"
+    fn x_keycode_to_keysym(d: std.ffi.MutPtr<u8>, keycode: u8, group: i32, level: i32) -> u64 = "XkbKeycodeToKeysym"
+    fn x_query_extension(d: std.ffi.MutPtr<u8>, name: std.ffi.CStr, mut opcode: Number, mut event: Number, mut error: Number) -> i32 = "XQueryExtension"
+    fn xi_query_version(d: std.ffi.MutPtr<u8>, mut major: Number, mut minor: Number) -> i32 = "XIQueryVersion"
+    fn xi_select_events(d: std.ffi.MutPtr<u8>, w: u64, mut mask: RawMask, count: i32) -> i32 = "XISelectEvents"
+    fn x_get_event_data(d: std.ffi.MutPtr<u8>, mut ev: XEvent) -> i32 = "XGetEventData"
+    fn x_free_event_data(d: std.ffi.MutPtr<u8>, mut ev: XEvent) = "XFreeEventData"
+    fn copy_raw_event(mut to: RawEventData, from: u64, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_raw_bits(mut to: RawBits, from: RawBits, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+}
+
+/// An int that C writes through a pointer.
+@repr(C)
+@derive(Copy)
+pub struct Number { value: i32 }
+
+/// XIEventMask: `bits` is the address of a RawBits.
+@repr(C)
+@derive(Copy)
+pub struct RawMask { device: i32, length: i32, bits: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct RawBits { bytes: [u8; 4] }
+
+/// The first 64 bytes of XIRawEvent.
+@repr(C)
+@derive(Copy)
+pub struct RawEventData { head: [u64; 4], extension: i32, kind: i32, time: u64, device: i32, source: i32, detail: i32, flags: i32 }
+
+@derive(Copy, Eq, Show)
+pub enum RawKind { KeyDown, KeyUp, ButtonDown }
+
+/// A key or mouse button anywhere on the desktop, seen without taking it.
+@derive(Copy, Eq, Show)
+pub struct RawEvent {
+    pub kind: RawKind,
+    /// The keycode, or the button's number.
+    pub code: u32,
+    /// Sent by a program such as xdotool, not by a real keyboard or mouse.
+    pub simulated: bool,
 }
 
 /// Which keys are down: one bit per keycode.
@@ -288,6 +328,61 @@ pub fn x11_grab_key(d: std.ffi.MutPtr<u8>, keycode: u32, modifiers: u32) -> bool
     false
 }
 
+/// Every keycode whose plain meaning is the keysym `name`.
+pub fn x11_keycodes(d: std.ffi.MutPtr<u8>, name: str) -> Vec<u32> needs { xlib } fails { std.Malformed } {
+    let out: Vec<u32> = []
+    provide { std.mem.Arena } {
+        let wanted = xlib.x_string_to_keysym(std.ffi.CStr.from_str(name)?)
+        if wanted == 0 { return out }
+        for code in 8u32..256 { if xlib.x_keycode_to_keysym(d, code.to_u8(), 0, 0) == wanted { out.push(code) } }
+    }
+    out
+}
+
+/// Report every key and mouse button from now on, as x11_raw_event. Nothing
+/// is grabbed: other programs get their keys as if nobody watched. False when
+/// the server has no XInput 2.1, the first version that also reports while
+/// another program holds a grab.
+pub fn x11_watch_keys(d: std.ffi.MutPtr<u8>) -> bool needs { xlib } {
+    let zero = Number { value: 0 }
+    let (opcode, event, error) = (zero, zero, zero)
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str("XInputExtension")? } catch { std.Malformed { .. } => return false }
+        if xlib.x_query_extension(d, name, mut opcode, mut event, mut error) == 0 { return false }
+    }
+    let (major, minor) = (Number { value: 2 }, Number { value: 2 })
+    if xlib.xi_query_version(d, mut major, mut minor) != 0 { return false }
+    if major.value < 2 || (major.value == 2 && minor.value < 1) { return false }
+    // RawKeyPress 13, RawKeyRelease 14, RawButtonPress 15, on all master devices (1)
+    let bits = RawBits { bytes: [0, 0xe0, 0, 0] }
+    let same = bits
+    // memcpy answers the address of its target, which XIEventMask needs
+    let at = xlib.copy_raw_bits(mut bits, same, 4)
+    let mask = RawMask { device: 1, length: 4, bits: at.raw() }
+    let failed = xlib.xi_select_events(d, x11_root(d), mut mask, 1) != 0
+    xlib.x_sync(d, 0)
+    !failed && bits.bytes[1] == 0xe0
+}
+
+/// The key or button in an event of type 35, after x11_watch_keys.
+pub fn x11_raw_event(d: std.ffi.MutPtr<u8>, ev: XEvent) -> Option<RawEvent> needs { xlib } {
+    let cookie = ev
+    if ev.type != 35 || xlib.x_get_event_data(d, mut cookie) == 0 { return .None }
+    let raw = RawEventData { head: [0; 4], extension: 0, kind: 0, time: 0, device: 0, source: 0, detail: 0, flags: 0 }
+    // XGenericEventCookie.data is at byte 48, where a key event has its subwindow
+    let _ = xlib.copy_raw_event(mut raw, cookie.subwindow, 64)
+    xlib.x_free_event_data(d, mut cookie)
+    let kind: RawKind = match raw.kind {
+        13 => .KeyDown,
+        14 => .KeyUp,
+        15 => .ButtonDown,
+        _ => return .None,
+    }
+    // The server creates its own four devices first, 2 to 5: the core pointer
+    // and keyboard, and the two that XTest events come from.
+    .Some(RawEvent { kind: kind, code: raw.detail.to_u32(), simulated: raw.source < 6 })
+}
+
 /// Release the grab on `keycode` under AnyModifier (dictate.py grab_hotkey
 /// teardown; AnyModifier = 32768).
 pub fn x11_release_key(d: std.ffi.MutPtr<u8>, keycode: u32) needs { xlib } {
@@ -347,6 +442,8 @@ test "keysym table covers every canonical key" {
 
 test "xevent matches the c layout size" {
     assert std.mem.size_of<XEvent>() == 192
+    assert std.mem.size_of<RawEventData>() == 64
+    assert std.mem.size_of<RawMask>() == 16
     let ev = blank_xevent()
     assert ev.type == 0
     assert ev.keycode == 0
@@ -356,6 +453,21 @@ test "xevent matches the c layout size" {
 
 test "pollfd matches the c layout size" {
     assert std.mem.size_of<PollFd>() == 8
+}
+
+// Under Xvfb with BLOODTALK_X11_LIVE=1.
+test "keys can be watched without a grab" {
+    provide { std.sys.SystemEnv, xlib, clib } {
+        if (std.sys.Env.var("BLOODTALK_X11_LIVE") ?? "") != "1" { return }
+        let .Some(d) = x11_connect() else { assert false; return }
+        assert x11_watch_keys(d)
+        assert x11_error_count(d) == 0
+        let (left, right) = (x11_keycodes(d, "Control_L")?, x11_keycodes(d, "Control_R")?)
+        assert left.len() > 0 && right.len() > 0 && left[0] != right[0]
+        assert x11_keycodes(d, "NoSuchKey")?.len() == 0
+        assert x11_raw_event(d, blank_xevent()).is_none()
+        x11_close(d)
+    }
 }
 
 // Needs a real X server: run under Xvfb with BLOODTALK_X11_LIVE=1.

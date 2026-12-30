@@ -31,6 +31,11 @@ written in [Blood](https://blood-lang.org).
 Hold **F9**, talk, let go. Or tap it once, talk hands-free, and tap again to stop. **Ctrl+Alt+V** puts the latest text in again.
 Closing the window leaves dictation running.
 
+**Settings → Shortcut** takes any key or combination, also **Ctrl, Alt, Shift or Super alone**, left or right. Ctrl+C, Alt+Tab, Ctrl+click
+and the like keep working: another key or a click within the first second makes it an ordinary combination, and nothing is recorded. To tell
+the two apart, Bloodtalk sees which keys go down while such a shortcut is set; it stores none of them. With **Type** instead of Paste, wait
+until the text is there before you press Ctrl again.
+
 ```bash
 bloodtalk                        # the window: history, settings, engine log
 bloodtalk start | stop | restart | status
