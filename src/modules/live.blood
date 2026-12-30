@@ -27,6 +27,8 @@ pub struct Recording {
     /// Left behind by a crash: saved, never typed, and decoded only when no
     /// live recording needs the model.
     pub recovered: bool,
+    /// The shortcut turned out to be part of another one, like Ctrl+C.
+    pub cancelled: bool,
     cuts: TieredSegmenter,
 }
 
@@ -73,6 +75,7 @@ pub fn LiveQueue.start(mut q: LiveQueue, move audio_path: Option<str>, recovered
         id: id,
         session: Session.new(move audio_path),
         recovered: recovered,
+        cancelled: false,
         cuts: TieredSegmenter.new(q.pause_sec, q.fine_pause_sec, 4.0, 2.0, 30.0, 0.004, 0.18),
     })
     id
@@ -123,6 +126,15 @@ pub fn LiveQueue.finish(mut q: LiveQueue, id: u64, min_sec: f64) -> Option<f64> 
     q.recordings[i].session.released_at = std.perf.now_ns().to_f64() / 1000000000.0
     q.recordings[i].session.finished = true
     .Some(seconds)
+}
+
+/// End a recording that was not meant as one: no decode, no text.
+pub fn LiveQueue.cancel(mut q: LiveQueue, id: u64) {
+    let .Some(i) = q.find(id) else { return }
+    if q.recordings[i].session.finished { return }
+    q.recordings[i].cancelled = true
+    q.recordings[i].session.discarded = true
+    q.recordings[i].session.finished = true
 }
 
 /// Record a problem that must keep the audio file from being deleted.
@@ -382,6 +394,21 @@ test "recordings complete in order and recovered ones wait" {
     assert recording.id == b && recording.session.discarded
     let .Decode { job, audio } = q.next() else { assert false; return }
     assert job.id == old && audio.len() == 16000
+}
+
+test "a cancelled recording is never decoded and holds nothing back" {
+    let q = LiveQueue.new(1.0, 0.3)
+    let a = q.start(.None, false)
+    feed_level(mut q, a, 5, 0.5)
+    q.cancel(a)
+    assert q.finish(a, 0.3).is_none()
+    let b = q.start(.None, false)
+    feed_level(mut q, b, 5, 0.5)
+    let _ = q.finish(b, 0.3)
+    let .Complete { recording } = q.next() else { assert false; return }
+    assert recording.id == a && recording.cancelled && recording.session.discarded
+    let .Decode { job, audio: _ } = q.next() else { assert false; return }
+    assert job.id == b
 }
 
 test "recording files are private and read back" {

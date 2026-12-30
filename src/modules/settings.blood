@@ -25,7 +25,7 @@ pub struct AppSettings {
     pub hud: bool,
     /// An ALSA device name such as plughw:1,0; None = the system default.
     pub device: Option<str>,
-    /// Any single key plus modifiers, e.g. ctrl+space.
+    /// Any single key plus modifiers, e.g. ctrl+space, or one modifier key: ctrl_r.
     pub hotkey: str,
 }
 

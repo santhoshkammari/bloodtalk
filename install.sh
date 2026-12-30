@@ -57,11 +57,12 @@ need_tools() {
     libraries="$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p)"
     [[ "$libraries" = *libXft.so.2* ]] || missing+=(libXft)
     [[ "$libraries" = *libXinerama.so.1* ]] || missing+=(libXinerama)
+    [[ "$libraries" = *libXi.so.6* ]] || missing+=(libXi)
     [ ${#missing[@]} -eq 0 ] && return
     echo "bloodtalk: missing ${missing[*]}. Install them first:" >&2
-    echo "  Debian, Ubuntu: sudo apt install alsa-utils xclip xdotool x11-utils libxft2 libxinerama1 curl zstd" >&2
-    echo "  Fedora:         sudo dnf install alsa-utils xclip xdotool xprop libXft libXinerama curl zstd" >&2
-    echo "  Arch:           sudo pacman -S alsa-utils xclip xdotool xorg-xprop libxft libxinerama curl zstd" >&2
+    echo "  Debian, Ubuntu: sudo apt install alsa-utils xclip xdotool x11-utils libxft2 libxinerama1 libxi6 curl zstd" >&2
+    echo "  Fedora:         sudo dnf install alsa-utils xclip xdotool xprop libXft libXinerama libXi curl zstd" >&2
+    echo "  Arch:           sudo pacman -S alsa-utils xclip xdotool xorg-xprop libxft libxinerama libxi curl zstd" >&2
     exit 1
 }
 

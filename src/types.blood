@@ -51,7 +51,8 @@ pub enum EngineState {
 
 /// A parsed dictation shortcut, e.g. { modifiers: ["ctrl"], key: "space" }.
 /// Modifiers are canonical lowercase names (ctrl, alt, shift, super);
-/// key is the canonical key name (space, return, f9, comma, ...).
+/// key is the canonical key name (space, return, f9, comma, ...), or one
+/// modifier key alone (ctrl_r, alt_l, ...), and then modifiers is empty.
 /// Ported from phonon-dictation/hotkey.py HotkeySpec.
 pub struct HotkeySpec {
     pub modifiers: Vec<str>,

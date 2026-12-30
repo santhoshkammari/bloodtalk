@@ -7,12 +7,13 @@ Package {
             "XGrabKey", "XUngrabKey", "XPending", "XNextEvent", "XConnectionNumber",
             "XDefaultScreen", "XRootWindow", "XSync", "XSetErrorHandler",
             "XSaveContext", "XFindContext", "XQueryKeymap", "phonon_x_error",
+            "XkbKeycodeToKeysym", "XQueryExtension", "XIQueryVersion", "XISelectEvents", "XGetEventData", "XFreeEventData",
             "poll",
             "XCreateWindow", "XMatchVisualInfo", "XDefaultVisual", "XDefaultDepth", "XCreateColormap", "XCreatePixmap", "XFreePixmap", "XCreateGC", "XFreeGC", "XSetForeground", "XFillRectangle", "XDrawPoint", "XCopyArea", "XMapRaised", "XUnmapWindow", "XMoveWindow", "XDestroyWindow", "XStoreName", "XFlush", "XQueryPointer", "XFree", "XineramaQueryScreens", "memcpy", "XShapeCombineRectangles", "XftFontOpenName", "XftDrawCreate", "XftDrawDestroy", "XftDrawStringUtf8", "XftTextExtentsUtf8",
             "XInternAtom", "XChangeProperty", "XLookupString",
         ]
         linux: Link {
-            libs: ["X11", "Xext", "Xinerama", "Xft"]
+            libs: ["X11", "Xext", "Xinerama", "Xft", "Xi"]
         }
     }
 }

@@ -32,6 +32,9 @@ struct App {
     set: AppSettings,
     changed: bool,
     listening: bool,
+    /// While listening: the Ctrl, Alt, Shift or Super key that went down alone.
+    /// It becomes the shortcut when it is let go with nothing else pressed.
+    lone: u32,
     login: bool,
     microphones: Vec<Microphone>,
     // Engine log
@@ -109,9 +112,15 @@ fn shortcut_pressed(d: std.ffi.MutPtr<u8>, ev: phonon.ffi.XEvent) -> Option<str>
     .None
 }
 
+/// The keycode when it is a modifier key pressed with nothing else down, or 0.
+fn lone_pressed(d: std.ffi.MutPtr<u8>, ev: phonon.ffi.XEvent) -> u32 needs { phonon.ffi.xlib } {
+    // Shift, Ctrl, Alt, Super, AltGr
+    if ev.state & 0xcd != 0 || hotkey_lone_named(d, ev.keycode).is_none() { 0 } else { ev.keycode }
+}
+
 /// A letter, digit, Space or the like on its own could no longer be typed.
 fn shortcut_blocks_typing(shortcut: str) -> bool {
-    if shortcut.contains("+") { return false }
+    if shortcut.contains("+") || hotkey_is_lone(shortcut) { return false }
     let harmless = ["insert", "menu", "pause", "print", "scroll_lock", "num_lock", "caps_lock"]
     for name in harmless { if shortcut == name { return false } }
     !hotkey_is_function(shortcut)
@@ -350,7 +359,7 @@ fn draw_settings(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, 
     let left = SIDE + 24
     let right = width - 42
     let rows = [
-        ("Shortcut", "Hold it to talk, or tap it to talk hands-free"),
+        ("Shortcut", "Hold to talk, tap for hands-free. Ctrl or Alt alone works too"),
         ("Tap length", "A shorter press than this starts hands-free"),
         ("Pause between sentences", "The text is final after this much silence"),
         ("Short pause", "Work starts early here, so you wait less at the end"),
@@ -372,7 +381,10 @@ fn draw_settings(mut w: App) needs { phonon.ffi.xdraw, std.sys.Env, std.sys.Fs, 
     // shortcut
     let keys = if w.listening { "Press the keys…" } else { shortcut_label(w.set.hotkey) }
     let wide = std.num.max(w.ui.button_width(keys), 130)
-    if w.ui.button(right - wide, at[0], wide, keys, if w.listening { .Main } else { .Quiet }, PANEL) { w.listening = !w.listening }
+    if w.ui.button(right - wide, at[0], wide, keys, if w.listening { .Main } else { .Quiet }, PANEL) {
+        w.listening = !w.listening
+        w.lone = 0
+    }
     if w.set.hotkey != HOTKEY_DEFAULT && !w.listening {
         let reset = w.ui.button_width("Reset")
         if w.ui.button(right - wide - 8 - reset, at[0], reset, "Reset", .Quiet, PANEL) {
@@ -548,16 +560,26 @@ fn choose_next(mut w: App, by: i32) {
     w.first = std.num.clamp(w.first, at - history_rows(w) + 1, at)
 }
 
+/// The shortcut the Settings page was waiting for.
+fn shortcut_chosen(mut w: App, keys: str) {
+    w.listening = false
+    w.lone = 0
+    // Esc alone leaves the shortcut as it was
+    if keys != "escape" && keys != w.set.hotkey {
+        w.changed = true
+        w.set.hotkey = keys.clone()
+    }
+}
+
+fn key_released(mut w: App, ev: phonon.ffi.XEvent) needs { phonon.ffi.xlib } {
+    if !w.listening || w.lone == 0 || ev.keycode != w.lone { return }
+    if hotkey_lone_named(w.ui.canvas.d, w.lone) is .Some(key) { shortcut_chosen(mut w, key) }
+}
+
 fn key_pressed(mut w: App, ev: phonon.ffi.XEvent) needs { phonon.ffi.xlib, phonon.ffi.xwindow } {
     if w.listening {
-        if shortcut_pressed(w.ui.canvas.d, ev) is .Some(keys) {
-            w.listening = false
-            // Esc alone leaves the shortcut as it was
-            if keys != "escape" && keys != w.set.hotkey {
-                w.changed = true
-                w.set.hotkey = keys
-            }
-        }
+        w.lone = lone_pressed(w.ui.canvas.d, ev)
+        if shortcut_pressed(w.ui.canvas.d, ev) is .Some(keys) { shortcut_chosen(mut w, keys) }
         return
     }
     let (keysym, text) = phonon.ffi.event_key(ev)
@@ -593,15 +615,15 @@ pub fn window_run() -> u8
     let height = std.num.clamp(m.height.to_i32() - 130, 600, 700)
     let x = m.x.to_i32() + (m.width.to_i32() - width) / 2
     let y = m.y.to_i32() + (m.height.to_i32() - height) / 2
-    // keys, buttons, pointer, exposure, size
-    let canvas = phonon.ffi.canvas_open(d, x, y, width.to_u32(), height.to_u32(), false, 0x28045)
+    // keys down and up, buttons, pointer, exposure, size
+    let canvas = phonon.ffi.canvas_open(d, x, y, width.to_u32(), height.to_u32(), false, 0x28047)
     phonon.ffi.window_setup(canvas, WINDOW_CLASS, "Bloodtalk", 900, 600)
     let set = settings_load(.None)
     let w = App {
         ui: Ui { canvas: canvas, font: fonts_open(d), x: -1, y: -1, click: false },
         page: 0, engine: .Stopped, shortcut: shortcut_label(set.hotkey), note: "", note_until: 0,
         all: [], query: "", chosen: "", first: 0, text_first: 0, asked: "",
-        set: set, changed: false, listening: false, login: autostart_enabled(), microphones: microphones_find(),
+        set: set, changed: false, listening: false, lone: 0, login: autostart_enabled(), microphones: microphones_find(),
         log: [], log_up: 0,
     }
     if engine_running_pid().is_none() { start_engine(mut w) }
@@ -622,6 +644,10 @@ pub fn window_run() -> u8
             match ev.type {
                 2 => {
                     key_pressed(mut w, ev)
+                    redraw = true
+                }
+                3 => {
+                    key_released(mut w, ev)
                     redraw = true
                 }
                 4 => {
@@ -686,6 +712,7 @@ test "only a bare typing key gets the warning, and every key is a valid shortcut
     assert !shortcut_blocks_typing("f9")
     assert !shortcut_blocks_typing("pause")
     assert !shortcut_blocks_typing("ctrl+space")
+    assert !shortcut_blocks_typing("ctrl_r")
     for key in shortcut_keys() { assert (hotkey_normalise(key) ?? "") == key }
 }
 

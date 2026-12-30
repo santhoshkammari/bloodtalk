@@ -240,10 +240,12 @@ pub fn clip_restore(saved: SavedClip) -> bool needs { std.sys.Process } {
     clip_write(saved.text.clone(), paste_mime())
 }
 
-pub fn type_keys(text: str) -> bool needs { std.sys.Process } {
+/// `clear` lets go of the modifiers that are down and presses them again
+/// afterwards. When one is let go meanwhile, that leaves it stuck.
+pub fn type_keys(text: str, clear: bool) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("xdotool")
     std.sys.arg(mut cmd, "type")
-    std.sys.arg(mut cmd, "--clearmodifiers")
+    if clear { std.sys.arg(mut cmd, "--clearmodifiers") }
     std.sys.arg(mut cmd, "--delay")
     std.sys.arg(mut cmd, "1")
     std.sys.arg(mut cmd, "--")
@@ -252,10 +254,10 @@ pub fn type_keys(text: str) -> bool needs { std.sys.Process } {
     try { exit_ok((std.sys.Process.run_status(cmd)?).status) } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn key_event(keysym: str) -> bool needs { std.sys.Process } {
+pub fn key_event(keysym: str, clear: bool) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("xdotool")
     std.sys.arg(mut cmd, "key")
-    std.sys.arg(mut cmd, "--clearmodifiers")
+    if clear { std.sys.arg(mut cmd, "--clearmodifiers") }
     std.sys.arg(mut cmd, keysym.clone())
     std.sys.timeout(mut cmd, clip_timeout_ns())
     try { exit_ok((std.sys.Process.run_status(cmd)?).status) } catch { std.sys.IoError { .. } => false }
@@ -279,7 +281,7 @@ pub fn window_classes() -> std.BTreeSet<str> needs { std.sys.Process } fails { s
     parse_wm_class(out.stdout)
 }
 
-priv fn paste_attempt(text: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn paste_attempt(text: str, clear: bool) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let classes = window_classes()?
     if paste_plan(classes) is .TypeOnly {
         return false
@@ -290,7 +292,7 @@ priv fn paste_attempt(text: str) -> bool needs { std.sys.Process, std.sys.Clock 
         return false
     }
     let keysym = if paste_plan(classes) is .ShiftPaste { "ctrl+shift+v" } else { "ctrl+v" }
-    if !key_event(keysym) {
+    if !key_event(keysym, clear) {
         return false
     }
     if saved is .Some(snapshot) {
@@ -306,8 +308,8 @@ priv fn paste_attempt(text: str) -> bool needs { std.sys.Process, std.sys.Clock 
 // Reference paste(): False when it was not attempted (the caller should
 // type). Any IO error degrades the same way, like the reference exception
 // path into insert().
-pub fn paste_text(text: str) -> bool needs { std.sys.Process, std.sys.Clock } {
-    try { paste_attempt(text)? } catch { std.sys.IoError { .. } => false }
+pub fn paste_text(text: str, clear: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    try { paste_attempt(text, clear)? } catch { std.sys.IoError { .. } => false }
 }
 
 // ---- tests: pure logic only ----

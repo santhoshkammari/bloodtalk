@@ -5,7 +5,7 @@ Speed reports from other processors are welcome too, even without code.
 
 ```bash
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.22
-sudo apt install libx11-dev libxext-dev libxft-dev libxinerama-dev
+sudo apt install libx11-dev libxext-dev libxft-dev libxinerama-dev libxi-dev
 blood check && blood test
 ./install.sh --build     # build for your processor and install
 ```

@@ -99,6 +99,15 @@ pub struct Canvas {
     depth: i32,
 }
 
+/// The modifiers and mouse buttons that are down: Shift 1, Caps Lock 2, Ctrl 4, Alt 8,
+/// Super 64, AltGr 128, mouse buttons 0x1f00.
+pub fn held_mask(d: std.ffi.MutPtr<u8>) -> u32 needs { xlib, xdraw } {
+    let zero = Cell { value: 0 }
+    let (root, child, root_x, root_y, x, y, mask) = (zero, zero, zero, zero, zero, zero, zero)
+    let _ = xdraw.query_pointer(d, x11_root(d), mut root, mut child, mut root_x, mut root_y, mut x, mut y, mut mask)
+    mask.value.to_u32() & 0x1fcf
+}
+
 /// The monitor the pointer is on, or the first one.
 pub fn monitor_at_pointer(d: std.ffi.MutPtr<u8>) -> Monitor needs { xlib, xdraw } {
     let zero = Cell { value: 0 }
