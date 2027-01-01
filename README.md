@@ -1,6 +1,8 @@
 <p align="center"><img src="assets/bloodtalk.svg" width="112" alt="Bloodtalk icon: a red drop with a sound wave cut out of it"></p>
 <h1 align="center">Bloodtalk</h1>
 <p align="center">
+  <a href="https://github.com/santhoshkammari/bloodtalk/stargazers"><img src="https://img.shields.io/github/stars/santhoshkammari/bloodtalk?style=flat" alt="Stars"></a>
+  <a href="https://hits.sh/github.com/santhoshkammari/bloodtalk/"><img src="https://hits.sh/github.com/santhoshkammari/bloodtalk.svg?label=visits&color=dc1f3a" alt="Visits"></a>
   <a href="https://github.com/santhoshkammari/bloodtalk/actions/workflows/ci.yml"><img src="https://github.com/santhoshkammari/bloodtalk/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/santhoshkammari/bloodtalk/releases/latest"><img src="https://img.shields.io/github/v/release/santhoshkammari/bloodtalk?color=dc1f3a" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/santhoshkammari/bloodtalk?color=dc1f3a" alt="License"></a>
